@@ -25,6 +25,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/messages", post(proxy_messages))
         .route("/v1/embeddings", post(proxy_embeddings))
         .route("/v1/systemone", post(proxy_systemone))
+        .route("/v1/audio/transcriptions", post(proxy_audio_transcriptions))
         .layer(DefaultBodyLimit::max(max_body_bytes));
 
     let admin_routes = Router::new()
@@ -214,6 +215,282 @@ async fn proxy_systemone(
     body: Bytes,
 ) -> Response {
     proxy_post(state, "/systemone", "systemone", headers, body).await
+}
+
+async fn proxy_audio_transcriptions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
+
+    let Some(content_type) = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+    else {
+        return protocol_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            "Content-Type must be multipart/form-data",
+            false,
+        );
+    };
+
+    let Some(boundary) = extract_multipart_boundary(&content_type) else {
+        return protocol_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+            "Content-Type must be multipart/form-data with a boundary parameter",
+            false,
+        );
+    };
+
+    let model_span = find_multipart_field_span(&body, &boundary, "model");
+    let requested_model = model_span
+        .as_ref()
+        .and_then(|(s, e)| std::str::from_utf8(&body[*s..*e]).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "transcribe".to_string());
+
+    let snap = state.current_snapshot();
+    let stream_idle_timeout = Duration::from_secs(snap.config.stream_idle_timeout_secs.max(5));
+    let candidates = state.select_candidates(&requested_model, "audio", None);
+
+    if candidates.is_empty() {
+        let model_known = snap.config.models.contains_key(&requested_model);
+        let (status, err_type, msg) = if model_known {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "llmgw_no_backend",
+                format!(
+                    "No healthy backend supporting `audio` is available for model `{requested_model}`"
+                ),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                format!("Unknown or unavailable audio model `{requested_model}`"),
+            )
+        };
+        return protocol_error(status, err_type, &msg, false);
+    }
+
+    let mut last_err = String::from("all audio backends failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
+    let mut attempted = HashSet::new();
+
+    for pass in 0..2 {
+        for cand in &candidates {
+            if attempted.contains(&cand.backend) {
+                continue;
+            }
+            let rt = cand.runtime.clone();
+            if !rt.is_available() {
+                continue;
+            }
+
+            let permit = if pass == 0 {
+                match rt.semaphore.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
+                }
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_secs(rt.config.first_byte_timeout_secs),
+                    rt.semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => p,
+                    _ => continue,
+                }
+            };
+
+            if !rt.is_available() {
+                drop(permit);
+                continue;
+            }
+
+            attempted.insert(cand.backend.clone());
+            let guard = InFlightGuard::acquire_with_permit(rt.clone(), permit);
+            let url = format!("{}/audio/transcriptions", rt.config.base_url.trim_end_matches('/'));
+
+            let outbound_body: Bytes = match (&model_span, cand.upstream_model == requested_model) {
+                (_, true) => body.clone(),
+                (Some((s, e)), false) => {
+                    let mut rebuilt = Vec::with_capacity(
+                        body.len() - (e - s) + cand.upstream_model.len(),
+                    );
+                    rebuilt.extend_from_slice(&body[..*s]);
+                    rebuilt.extend_from_slice(cand.upstream_model.as_bytes());
+                    rebuilt.extend_from_slice(&body[*e..]);
+                    Bytes::from(rebuilt)
+                }
+                (None, false) => body.clone(),
+            };
+
+            let mut req = state
+                .http_client
+                .post(&url)
+                .header("content-type", &content_type)
+                .body(outbound_body);
+
+            if let Some(ref key) = rt.resolved_api_key {
+                req = req.header(
+                    &rt.config.auth_header,
+                    format!("{}{}", rt.config.auth_prefix, key),
+                );
+            }
+            for (k, v) in &rt.config.extra_headers {
+                req = req.header(k, v);
+            }
+
+            let started = Instant::now();
+            let send_res = tokio::time::timeout(
+                Duration::from_secs(rt.config.first_byte_timeout_secs),
+                req.send(),
+            )
+            .await;
+
+            match send_res {
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let code = status.as_u16();
+                    let is_retryable = matches!(code, 429 | 500 | 502 | 503 | 504 | 529);
+                    if is_retryable {
+                        last_err = format!("{} returned HTTP {}", cand.backend, code);
+                        last_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+                        warn!(backend = %cand.backend, status = code, "audio pre-stream failover triggered");
+                        if matches!(code, 502 | 503 | 504) {
+                            state.trip_circuit_breaker(&rt, last_err.clone());
+                        }
+                        continue;
+                    }
+                    info!(
+                        model = %requested_model,
+                        upstream_model = %cand.upstream_model,
+                        backend = %cand.backend,
+                        status = code,
+                        ttfb_ms = started.elapsed().as_millis() as u64,
+                        "routed audio transcription"
+                    );
+                    return build_streaming_response(
+                        resp,
+                        cand.backend.clone(),
+                        cand.upstream_model.clone(),
+                        guard,
+                        stream_idle_timeout,
+                    );
+                }
+                Ok(Err(err)) => {
+                    last_err = format!("{} transport error", cand.backend);
+                    last_status = StatusCode::BAD_GATEWAY;
+                    warn!(backend = %cand.backend, %err, "audio backend failed, failing over");
+                    if err.is_connect() || err.is_timeout() {
+                        state.trip_circuit_breaker(&rt, format!("{err}"));
+                    }
+                }
+                Err(_) => {
+                    last_err = format!(
+                        "{} timed out after {}s waiting for transcription",
+                        cand.backend, rt.config.first_byte_timeout_secs
+                    );
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    warn!(backend = %cand.backend, "audio timeout, failing over");
+                }
+            }
+        }
+    }
+
+    protocol_error(
+        last_status,
+        "llmgw_upstream_failed",
+        &format!("All audio backends failed for `{requested_model}`: {last_err}"),
+        false,
+    )
+}
+
+fn extract_multipart_boundary(content_type: &str) -> Option<String> {
+    if !content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data")
+    {
+        return None;
+    }
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("boundary") {
+                let b = v.trim().trim_matches('"').trim();
+                if !b.is_empty() {
+                    return Some(b.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Locate the byte span `(start, end)` of a form-data field's value inside a raw multipart body.
+fn find_multipart_field_span(body: &[u8], boundary: &str, field_name: &str) -> Option<(usize, usize)> {
+    let delim = format!("--{boundary}");
+    let delim_bytes = delim.as_bytes();
+    let needle_name = format!("name=\"{field_name}\"");
+
+    let mut pos = 0usize;
+    while let Some(rel) = find_bytes(&body[pos..], delim_bytes) {
+        let part_start = pos + rel + delim_bytes.len();
+        if part_start + 2 <= body.len() && &body[part_start..part_start + 2] == b"--" {
+            break;
+        }
+        let headers_start = if body.get(part_start..part_start + 2) == Some(b"\r\n") {
+            part_start + 2
+        } else if body.get(part_start..part_start + 1) == Some(b"\n") {
+            part_start + 1
+        } else {
+            pos = part_start;
+            continue;
+        };
+
+        let (hdr_end_rel, sep_len) =
+            if let Some(i) = find_bytes(&body[headers_start..], b"\r\n\r\n") {
+                (i, 4)
+            } else if let Some(i) = find_bytes(&body[headers_start..], b"\n\n") {
+                (i, 2)
+            } else {
+                break;
+            };
+
+        let hdr_bytes = &body[headers_start..headers_start + hdr_end_rel];
+        let val_start = headers_start + hdr_end_rel + sep_len;
+        let next_delim_rel = find_bytes(&body[val_start..], delim_bytes)?;
+        let mut val_end = val_start + next_delim_rel;
+        if val_end >= val_start + 2 && &body[val_end - 2..val_end] == b"\r\n" {
+            val_end -= 2;
+        } else if val_end >= val_start + 1 && &body[val_end - 1..val_end] == b"\n" {
+            val_end -= 1;
+        }
+
+        if let Ok(hdr_str) = std::str::from_utf8(hdr_bytes) {
+            if hdr_str.to_ascii_lowercase().contains(&needle_name.to_ascii_lowercase()) {
+                return Some((val_start, val_end));
+            }
+        }
+        pos = val_start + next_delim_rel;
+    }
+    None
 }
 
 struct InFlightGuard {
@@ -638,6 +915,32 @@ mod tests {
     use axum::http::Request;
     use std::path::PathBuf;
     use tower::ServiceExt;
+
+    #[test]
+    fn multipart_model_extraction_and_rewrite_preserves_binary_payload() {
+        let ct = r#"multipart/form-data; boundary="----test123""#;
+        let boundary = extract_multipart_boundary(ct).unwrap();
+        assert_eq!(boundary, "----test123");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            b"------test123\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ntranscribe\r\n",
+        );
+        body.extend_from_slice(
+            b"------test123\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\n\x00\xFF\x01RAWWAV\r\n------test123--\r\n",
+        );
+
+        let (s, e) = find_multipart_field_span(&body, &boundary, "model").unwrap();
+        assert_eq!(&body[s..e], b"transcribe");
+
+        let mut rewritten = Vec::new();
+        rewritten.extend_from_slice(&body[..s]);
+        rewritten.extend_from_slice(b"Qwen3-ASR-0.6B-Q8_0");
+        rewritten.extend_from_slice(&body[e..]);
+        let (s2, e2) = find_multipart_field_span(&rewritten, &boundary, "model").unwrap();
+        assert_eq!(&rewritten[s2..e2], b"Qwen3-ASR-0.6B-Q8_0");
+        assert!(find_bytes(&rewritten, b"\x00\xFF\x01RAWWAV").is_some());
+    }
 
     #[test]
     fn preserve_order_keeps_json_schema_key_order_intact() {

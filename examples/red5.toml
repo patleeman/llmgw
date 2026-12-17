@@ -18,7 +18,7 @@ priority = 2
 max_concurrent = 1
 max_rtt_ms = 250
 first_byte_timeout_secs = 180
-protocols = ["openai", "anthropic", "embeddings"]
+protocols = ["openai", "anthropic", "embeddings", "audio"]
 
 [backends.opencode-go]
 base_url = "https://opencode.ai/inference/go/openai/v1"
@@ -102,3 +102,9 @@ backends = ["opencode-go-systemone"]
 
 [models."gemini-decision-2"]
 backends = ["opencode-go-systemone"]
+
+# Speech-to-text (/v1/audio/transcriptions)
+[models."transcribe"]
+routes = [
+  { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-Q8_0" },
+]

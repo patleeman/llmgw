@@ -237,13 +237,6 @@ impl AppState {
         Some(rt.in_flight.load(Ordering::Relaxed))
     }
 
-    pub fn in_flight_for(&self, node: &str) -> Option<usize> {
-        let snap = self.current_snapshot();
-        snap.runtimes
-            .get(node)
-            .map(|rt| rt.in_flight.load(Ordering::Relaxed))
-    }
-
     pub fn trip_circuit_breaker(&self, rt: &BackendRuntime, err: String) {
         let cooldown_secs = self.current_snapshot().config.circuit_breaker_secs;
         let mut m = rt.inner.lock().unwrap_or_else(|e| e.into_inner());

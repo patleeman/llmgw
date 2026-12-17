@@ -10,7 +10,7 @@ base_url = "http://127.0.0.1:8100/v1"
 priority = 1
 max_concurrent = 1
 first_byte_timeout_secs = 180
-protocols = ["openai", "anthropic", "embeddings"]
+protocols = ["openai", "anthropic", "embeddings", "audio"]
 
 [backends.red5]
 base_url = "https://red5.tail5a01ec.ts.net:8080/v1"
@@ -102,3 +102,9 @@ backends = ["opencode-go-systemone"]
 
 [models."gemini-decision-2"]
 backends = ["opencode-go-systemone"]
+
+# Speech-to-text (/v1/audio/transcriptions)
+[models."transcribe"]
+routes = [
+  { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-Q8_0" },
+]
