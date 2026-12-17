@@ -1,0 +1,136 @@
+---
+name: llmgw
+description: Operate, configure, and troubleshoot Patrick's local-first Rust LLM inference gateway (llmgw) across red5 and Patrick's MegaMac, including routing, decision models, draining before GPU training/evals, and adding external cloud overflow (OpenRouter, OpenCode Go).
+---
+
+# llmgw — Local-First LLM Inference Gateway
+
+`llmgw` is a single-binary Rust reverse-proxy gateway and CLI (`https://github.com/patleeman/llmgw`) running identically on **both `red5` and `Patrick's MegaMac`** at `http://127.0.0.1:4000/v1`.
+
+Every local client (`pi`, BB Studio `Pi` threads, Claude Code, scripts) points at `http://127.0.0.1:4000/v1`. Each machine prefers its own local GPU/oMLX backend first and transparently overflows over Tailscale to the other machine (or optional cloud backends) when busy, drained, or down.
+
+---
+
+## Topology & Endpoints
+
+| Machine | Gateway Listen | Local Backend | Tailscale Serve Endpoint | Service Unit |
+| :--- | :--- | :--- | :--- | :--- |
+| **`red5`** (Linux) | `127.0.0.1:4000` | `llama-server` (`127.0.0.1:8080/v1`) | `https://red5.tail5a01ec.ts.net:8080/v1` | `systemd --user`: `~/.config/systemd/user/llmgw.service` |
+| **`MegaMac`** (macOS) | `127.0.0.1:4000` | `oMLX` (`127.0.0.1:8100/v1`) | `https://patricks-megamac.tail5a01ec.ts.net:8100/v1` | `launchd`: `~/Library/LaunchAgents/com.patrick.llmgw.plist` |
+
+- **Binary:** `~/.local/bin/llmgw` (both machines)
+- **Config:** `~/.config/llmgw/config.toml` (both machines)
+- **Source repo:** `/data/src/llmgw` (`red5`), `~/workingdir/src/llmgw` (`MegaMac`)
+- **Pi / BB provider:** `llmgw` in `~/.pi/agent/models.json` on both machines (`llmgw/qwen4-35b-a3b`, `llmgw/decision`)
+
+### Supported Pass-Through APIs
+- `GET /v1/models` — merged list of currently routable models
+- `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming + non-streaming, preserves `chat_template_kwargs`, `preserve_thinking`, `reasoning_content`, `top_k`, `min_p`, tool calls)
+- `POST /v1/messages` — Anthropic Messages pass-through
+- `POST /v1/embeddings` — Embeddings pass-through
+- `GET /healthz` — Liveness check
+- Response headers added on every routed call: `x-llmgw-backend` and `x-llmgw-upstream-model`
+
+---
+
+## Day-to-Day CLI Commands
+
+```bash
+llmgw status              # Live table: status (UP/AWAY/DOWN/DRAINED), priority, in-flight, RTT, reqs
+llmgw status --json       # Machine-readable status JSON
+llmgw models              # List currently routable model IDs
+llmgw drain red5          # Shift traffic off red5 before taste-bench / training (zero errors)
+llmgw undrain red5        # Re-enable red5 when GPU is free
+llmgw reload              # Hot-reload ~/.config/llmgw/config.toml without dropping active streams
+```
+
+### Always Drain Before Exclusive GPU Jobs on `red5`
+Before stopping `llama-qwen4.service` for `taste-bench` or LoRA training:
+```bash
+llmgw drain red5
+# ... run training / eval ...
+llmgw undrain red5
+```
+Traffic automatically shifts to `megamac` (if online on LAN) or any configured cloud overflow.
+
+---
+
+## How Routing Works
+1. **Active health probe (every 10s):** Polls `{base_url}/models` for backends with `health_check = true`.
+2. **LAN-latency gate (`max_rtt_ms = 250`):** If a remote Tailscale node exceeds `max_rtt_ms`, it is marked `AWAY` and excluded — so taking MegaMac offline or onto hotel Wi-Fi never stalls `red5`.
+3. **KV-cache sticky affinity:** Hashes `(model, system prompt prefix, first user message)` via `blake3` (15-min TTL) so multi-turn sessions stay warm on the same node when it has capacity.
+4. **Primary + Overflow:** Picks the lowest `priority` node with `in_flight < max_concurrent`. Concurrent requests spill to the next priority tier.
+5. **Pre-stream failover:** If a backend refuses connection or returns `502`/`503`/`504` before streaming begins, `llmgw` trips a 30s passive circuit breaker and retries the next healthy backend transparently.
+
+---
+
+## Adding Models, Decision Aliases, Multi-GPU Backends & Cloud Overflow
+
+Edit `~/.config/llmgw/config.toml` and run `llmgw reload`.
+
+### 1. Decision / Fast Local Alias (Non-Thinking)
+```toml
+[models."decision"]
+routes = [
+  { backend = "red5-cuda", upstream_model = "qwen4-9b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+  { backend = "red5",      upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+  { backend = "megamac",   upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+]
+```
+`default_extra_body` only fills keys the caller omitted, so caller overrides always win.
+
+### 2. Multi-GPU `red5` (e.g., 2× R9700 ROCm + 3090 Ti CUDA via OCuLink)
+Add a second local backend entry pointing to the second server port:
+```toml
+[backends.red5-cuda]
+base_url = "http://127.0.0.1:8081/v1"
+priority = 1
+max_concurrent = 4
+first_byte_timeout_secs = 20
+```
+
+### 3. External Cloud Overflow (OpenRouter / OpenCode Go)
+Store API keys in `~/.config/agent-keys/.env` (mode `0600`, never plaintext in `config.toml`):
+```toml
+[backends.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+priority = 100
+health_check = false          # passive circuit breaker only, no polling
+max_concurrent = 16
+first_byte_timeout_secs = 60
+extra_headers = { "HTTP-Referer" = "https://github.com/patleeman/llmgw", "X-Title" = "llmgw" }
+
+[backends.opencode]
+base_url = "https://opencode.ai/zen/v1"
+api_key_env = "OPENCODE_API_KEY"
+priority = 90
+health_check = false
+max_concurrent = 16
+```
+Lock to strictly local-only at any time with `llmgw drain openrouter`.
+
+---
+
+## Service Management & Updates
+
+### `red5` (Linux / systemd)
+```bash
+systemctl --user status llmgw.service
+journalctl --user -u llmgw.service -n 50 --no-pager
+systemctl --user restart llmgw.service
+```
+
+### `MegaMac` (macOS / launchd)
+```bash
+launchctl print gui/$(id -u)/com.patrick.llmgw
+tail -n 50 ~/.llmgw/logs/stderr.log
+launchctl kickstart -k gui/$(id -u)/com.patrick.llmgw
+```
+
+### Rebuilding After Code Changes
+```bash
+cd /data/src/llmgw   # or ~/workingdir/src/llmgw on MegaMac
+git pull && cargo build --release && cp target/release/llmgw ~/.local/bin/llmgw
+# then restart systemd (red5) or launchctl kickstart (MegaMac)
+```
