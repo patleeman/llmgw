@@ -49,6 +49,29 @@ enum Commands {
     Undrain { node: String },
     /// Hot-reload config.toml on the running daemon
     Reload,
+    /// Manage tailnet-only Tailscale Serve exposure (exposes /v1 only; /admin stays loopback-only)
+    Tailscale {
+        #[command(subcommand)]
+        action: TailscaleAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TailscaleAction {
+    /// Expose /v1 on your tailnet via `tailscale serve` (keeps /admin loopback-only)
+    On {
+        /// HTTPS port to expose on the tailnet (defaults to 4000)
+        #[arg(long, default_value_t = 4000)]
+        port: u16,
+    },
+    /// Stop exposing /v1 on the tailnet
+    Off {
+        /// HTTPS port to turn off (defaults to 4000)
+        #[arg(long, default_value_t = 4000)]
+        port: u16,
+    },
+    /// Show current `tailscale serve status`
+    Status,
 }
 
 #[tokio::main]
@@ -184,6 +207,38 @@ async fn main() -> Result<()> {
                 .json()
                 .await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
+        }
+        Commands::Tailscale { action } => {
+            use std::process::Command;
+            let local_base = cli.url.trim_end_matches('/');
+            let args: Vec<String> = match action {
+                TailscaleAction::On { port } => vec![
+                    "serve".into(),
+                    "--bg".into(),
+                    format!("--https={port}"),
+                    "--set-path=/v1".into(),
+                    format!("{local_base}/v1"),
+                ],
+                TailscaleAction::Off { port } => vec![
+                    "serve".into(),
+                    format!("--https={port}"),
+                    "--set-path=/v1".into(),
+                    "off".into(),
+                ],
+                TailscaleAction::Status => vec!["serve".into(), "status".into()],
+            };
+
+            let status = Command::new("tailscale")
+                .args(&args)
+                .status()
+                .context("failed to run `tailscale` CLI (is Tailscale installed?)")?;
+
+            if !status.success() {
+                anyhow::bail!(
+                    "`tailscale {}` exited with {status} (on Linux, retry with `sudo` or run `sudo tailscale set --operator=$USER` once)",
+                    args.join(" ")
+                );
+            }
         }
     }
 

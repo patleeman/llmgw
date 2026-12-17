@@ -42,6 +42,9 @@ llmgw models              # List currently routable model IDs
 llmgw drain red5          # Shift traffic off red5 before taste-bench / training (zero errors)
 llmgw undrain red5        # Re-enable red5 when GPU is free
 llmgw reload              # Hot-reload ~/.config/llmgw/config.toml without dropping active streams
+llmgw tailscale on        # Expose /v1 tailnet-only via Tailscale Serve (:4000); keeps /admin loopback-only
+llmgw tailscale off       # Stop exposing /v1 on the tailnet
+llmgw tailscale status    # Show current tailscale serve status
 ```
 
 ### Always Drain Before Exclusive GPU Jobs on `red5`
