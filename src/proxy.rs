@@ -211,10 +211,13 @@ async fn proxy_post(
             cand.default_extra_body.as_ref(),
         );
 
+        // Do NOT set reqwest's `.timeout(...)` here because reqwest applies it to the
+        // entire response body, which would kill long-running SSE streams mid-generation.
+        // Instead, wrap `req.send()` in `tokio::time::timeout` below so
+        // `first_byte_timeout_secs` applies strictly to headers / time-to-first-byte.
         let mut req = state
             .http_client
             .post(&url)
-            .timeout(Duration::from_secs(bcfg.first_byte_timeout_secs))
             .header("content-type", "application/json")
             .body(outbound_body);
 
@@ -249,8 +252,14 @@ async fn proxy_post(
             req = req.header(k, v);
         }
 
-        match req.send().await {
-            Ok(resp) => {
+        let send_res = tokio::time::timeout(
+            Duration::from_secs(bcfg.first_byte_timeout_secs),
+            req.send(),
+        )
+        .await;
+
+        match send_res {
+            Ok(Ok(resp)) => {
                 let status = resp.status();
                 if matches!(
                     status,
@@ -278,9 +287,17 @@ async fn proxy_post(
 
                 return build_streaming_response(resp, &cand.backend, &cand.upstream_model, guard);
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 last_err = format!("{} error: {}", cand.backend, err);
                 warn!(backend = %cand.backend, %err, "backend request failed, failing over");
+                state.trip_circuit_breaker(&cand.backend, last_err.clone());
+            }
+            Err(_) => {
+                last_err = format!(
+                    "{} timed out after {}s waiting for response headers",
+                    cand.backend, bcfg.first_byte_timeout_secs
+                );
+                warn!(backend = %cand.backend, timeout_secs = bcfg.first_byte_timeout_secs, "first-byte timeout, failing over");
                 state.trip_circuit_breaker(&cand.backend, last_err.clone());
             }
         }
