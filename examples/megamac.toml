@@ -13,7 +13,7 @@ first_byte_timeout_secs = 60
 base_url = "https://red5.tail5a01ec.ts.net:8080/v1"
 priority = 2
 max_concurrent = 1
-max_rtt_ms = 120
+max_rtt_ms = 250
 first_byte_timeout_secs = 30
 
 [models."qwen4-35b-a3b"]

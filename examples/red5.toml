@@ -13,7 +13,7 @@ first_byte_timeout_secs = 30
 base_url = "https://patricks-megamac.tail5a01ec.ts.net:8100/v1"
 priority = 2
 max_concurrent = 1
-max_rtt_ms = 80
+max_rtt_ms = 250
 first_byte_timeout_secs = 60
 
 # Optional external cloud overflow (add OPENROUTER_API_KEY / OPENCODE_API_KEY to ~/.config/agent-keys/.env)
