@@ -1,0 +1,29 @@
+listen = "127.0.0.1:4000"
+health_interval_secs = 10
+sticky_ttl_secs = 900
+circuit_breaker_secs = 30
+
+[backends.megamac]
+base_url = "http://127.0.0.1:8100/v1"
+priority = 1
+max_concurrent = 1
+first_byte_timeout_secs = 60
+
+[backends.red5]
+base_url = "https://red5.tail5a01ec.ts.net:8080/v1"
+priority = 2
+max_concurrent = 1
+max_rtt_ms = 120
+first_byte_timeout_secs = 30
+
+[models."qwen4-35b-a3b"]
+routes = [
+  { backend = "megamac" },
+  { backend = "red5" },
+]
+
+[models."decision"]
+routes = [
+  { backend = "megamac", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+  { backend = "red5", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+]

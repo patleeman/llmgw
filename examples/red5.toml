@@ -1,0 +1,39 @@
+listen = "127.0.0.1:4000"
+health_interval_secs = 10
+sticky_ttl_secs = 900
+circuit_breaker_secs = 30
+
+[backends.red5]
+base_url = "http://127.0.0.1:8080/v1"
+priority = 1
+max_concurrent = 1
+first_byte_timeout_secs = 30
+
+[backends.megamac]
+base_url = "https://patricks-megamac.tail5a01ec.ts.net:8100/v1"
+priority = 2
+max_concurrent = 1
+max_rtt_ms = 80
+first_byte_timeout_secs = 60
+
+# Optional external cloud overflow (add OPENROUTER_API_KEY / OPENCODE_API_KEY to ~/.config/agent-keys/.env)
+# [backends.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# priority = 100
+# health_check = false
+# max_concurrent = 16
+# first_byte_timeout_secs = 60
+# extra_headers = { "HTTP-Referer" = "https://github.com/patleeman/llmgw", "X-Title" = "llmgw" }
+
+[models."qwen4-35b-a3b"]
+routes = [
+  { backend = "red5" },
+  { backend = "megamac" },
+]
+
+[models."decision"]
+routes = [
+  { backend = "red5", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+  { backend = "megamac", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+]
