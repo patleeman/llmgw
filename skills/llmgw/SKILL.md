@@ -28,6 +28,7 @@ Every local client (`pi`, BB Studio `Pi` threads, Claude Code, scripts) points a
 - `POST /v1/chat/completions` — OpenAI Chat Completions (SSE streaming + non-streaming, preserves `chat_template_kwargs`, `preserve_thinking`, `reasoning_content`, `top_k`, `min_p`, tool calls)
 - `POST /v1/messages` — Anthropic Messages pass-through
 - `POST /v1/embeddings` — Embeddings pass-through
+- `POST /v1/systemone` — OpenCode SystemOne decision-model pass-through (`jev-1.14`, `gemini-decision-2`, used by BB Studio Smart Queue / Decisions)
 - `GET /healthz` — Liveness check
 - Response headers added on every routed call: `x-llmgw-backend` and `x-llmgw-upstream-model`
 

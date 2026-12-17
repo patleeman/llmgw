@@ -36,6 +36,14 @@ health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 60
 
+[backends.opencode-go-systemone]
+base_url = "https://opencode.ai/inference/go/systemone/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+priority = 90
+health_check = false
+max_concurrent = 16
+first_byte_timeout_secs = 10
+
 [models."qwen4-35b-a3b"]
 routes = [
   { backend = "megamac" },
@@ -81,3 +89,9 @@ backends = ["opencode-go-anthropic"]
 
 [models."claude-haiku-5-5"]
 backends = ["opencode-go-anthropic"]
+
+[models."jev-1.14"]
+backends = ["opencode-go-systemone"]
+
+[models."gemini-decision-2"]
+backends = ["opencode-go-systemone"]

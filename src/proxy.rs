@@ -21,6 +21,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(proxy_chat_completions))
         .route("/v1/messages", post(proxy_messages))
         .route("/v1/embeddings", post(proxy_embeddings))
+        .route("/v1/systemone", post(proxy_systemone))
         .route("/admin/status", get(admin_status))
         .route("/admin/drain/{node}", post(admin_drain))
         .route("/admin/undrain/{node}", post(admin_undrain))
@@ -124,6 +125,14 @@ async fn proxy_embeddings(
     body: Bytes,
 ) -> Response {
     proxy_post(state, "/embeddings", headers, body).await
+}
+
+async fn proxy_systemone(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    proxy_post(state, "/systemone", headers, body).await
 }
 
 struct InFlightGuard {
