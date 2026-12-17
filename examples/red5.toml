@@ -51,6 +51,15 @@ max_concurrent = 16
 first_byte_timeout_secs = 10
 protocols = ["systemone"]
 
+[backends.opencode-inference]
+base_url = "https://opencode.ai/inference/openai/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+priority = 90
+health_check = false
+max_concurrent = 16
+first_byte_timeout_secs = 60
+protocols = ["audio"]
+
 [models."qwen4-35b-a3b"]
 routes = [
   { backend = "red5" },
@@ -107,4 +116,5 @@ backends = ["opencode-go-systemone"]
 [models."transcribe"]
 routes = [
   { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-Q8_0" },
+  { backend = "opencode-inference", upstream_model = "whisper-large-v3-turbo" },
 ]
