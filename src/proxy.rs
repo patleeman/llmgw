@@ -209,10 +209,27 @@ async fn proxy_post(
             .header("content-type", "application/json")
             .body(outbound_body);
 
-        // Pass through Anthropic version / beta headers if present
-        for passthrough in ["anthropic-version", "anthropic-beta"] {
+        // Pass through Anthropic & session headers if present from client (Pi / Claude Code / Codex)
+        for passthrough in [
+            "anthropic-version",
+            "anthropic-beta",
+            "x-opencode-session",
+            "x-session-id",
+        ] {
             if let Some(val) = incoming_headers.get(passthrough) {
                 req = req.header(passthrough, val);
+            }
+        }
+
+        // If backend expects a stable session header (e.g. OpenCode Go `x-opencode-session`)
+        // and the caller didn't supply one, forward our stable conversation sticky key.
+        if let Some(ref sh) = bcfg.session_header {
+            if incoming_headers.get(sh.as_str()).is_none() {
+                let sid = sticky_key
+                    .as_deref()
+                    .map(|k| format!("llmgw-{k}"))
+                    .unwrap_or_else(|| "llmgw-default".to_string());
+                req = req.header(sh, sid);
             }
         }
 

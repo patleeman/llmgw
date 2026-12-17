@@ -132,6 +132,7 @@ impl AppState {
         }
 
         let http_client = reqwest::Client::builder()
+            .user_agent(concat!("llmgw/", env!("CARGO_PKG_VERSION")))
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .expect("failed to build reqwest client");

@@ -16,15 +16,25 @@ max_concurrent = 1
 max_rtt_ms = 250
 first_byte_timeout_secs = 60
 
-# Optional external cloud overflow (add OPENROUTER_API_KEY / OPENCODE_API_KEY to ~/.config/agent-keys/.env)
-# [backends.openrouter]
-# base_url = "https://openrouter.ai/api/v1"
-# api_key_env = "OPENROUTER_API_KEY"
-# priority = 100
-# health_check = false
-# max_concurrent = 16
-# first_byte_timeout_secs = 60
-# extra_headers = { "HTTP-Referer" = "https://github.com/patleeman/llmgw", "X-Title" = "llmgw" }
+[backends.opencode-go]
+base_url = "https://opencode.ai/inference/go/openai/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+session_header = "x-opencode-session"
+priority = 90
+health_check = false
+max_concurrent = 16
+first_byte_timeout_secs = 60
+
+[backends.opencode-go-anthropic]
+base_url = "https://opencode.ai/inference/go/anthropic/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+auth_header = "x-api-key"
+auth_prefix = ""
+session_header = "x-opencode-session"
+priority = 90
+health_check = false
+max_concurrent = 16
+first_byte_timeout_secs = 60
 
 [models."qwen4-35b-a3b"]
 routes = [
@@ -36,4 +46,38 @@ routes = [
 routes = [
   { backend = "red5", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
   { backend = "megamac", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
+  { backend = "opencode-go", upstream_model = "deepseek-v4.1-flash-fast", default_extra_body = { temperature = 0.2 } },
 ]
+
+[models."deepseek-v4.1-flash"]
+backends = ["opencode-go"]
+
+[models."deepseek-v4.1-flash-fast"]
+backends = ["opencode-go"]
+
+[models."deepseek-v4-pro"]
+backends = ["opencode-go"]
+
+[models."glm-5.4"]
+backends = ["opencode-go"]
+
+[models."glm-5.3-flash"]
+backends = ["opencode-go"]
+
+[models."kimi-k3.1-pro"]
+backends = ["opencode-go"]
+
+[models."minimax-m4"]
+backends = ["opencode-go"]
+
+[models."minimax-m3.1-flash"]
+backends = ["opencode-go"]
+
+[models."qwen4-max"]
+backends = ["opencode-go-anthropic"]
+
+[models."qwen3.8-max"]
+backends = ["opencode-go-anthropic"]
+
+[models."claude-haiku-5-5"]
+backends = ["opencode-go-anthropic"]

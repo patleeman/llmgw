@@ -82,6 +82,8 @@ pub struct BackendConfig {
     /// Additional HTTP headers (e.g. OpenRouter `HTTP-Referer`, `X-Title`).
     #[serde(default)]
     pub extra_headers: HashMap<String, String>,
+    /// Optional header name to receive a stable per-conversation session ID (e.g. `x-opencode-session`).
+    pub session_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

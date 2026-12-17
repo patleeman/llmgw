@@ -89,26 +89,42 @@ max_concurrent = 4
 first_byte_timeout_secs = 20
 ```
 
-### 3. External Cloud Overflow (OpenRouter / OpenCode Go)
-Store API keys in `~/.config/agent-keys/.env` (mode `0600`, never plaintext in `config.toml`):
+### 3. External Cloud Overflow (OpenCode Go & OpenRouter)
+`opencode-go` and `opencode-go-anthropic` are already configured on both `red5` and `MegaMac` using `OPENCODE_GO_API_KEY` from `~/.config/agent-keys/.env` (mode `0600`, synced from `~/.local/share/opencode/auth.json`).
+
+OpenCode Go requires a descriptive `User-Agent` (set automatically to `llmgw/<version>`) and a stable per-conversation `x-opencode-session` header (`session_header = "x-opencode-session"` forwards incoming client session headers or `llmgw`'s stable conversation sticky key):
+
 ```toml
-[backends.openrouter]
-base_url = "https://openrouter.ai/api/v1"
-api_key_env = "OPENROUTER_API_KEY"
-priority = 100
+[backends.opencode-go]
+base_url = "https://opencode.ai/inference/go/openai/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+session_header = "x-opencode-session"
+priority = 90
 health_check = false          # passive circuit breaker only, no polling
 max_concurrent = 16
 first_byte_timeout_secs = 60
-extra_headers = { "HTTP-Referer" = "https://github.com/patleeman/llmgw", "X-Title" = "llmgw" }
 
-[backends.opencode]
-base_url = "https://opencode.ai/zen/v1"
-api_key_env = "OPENCODE_API_KEY"
+[backends.opencode-go-anthropic]
+base_url = "https://opencode.ai/inference/go/anthropic/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+auth_header = "x-api-key"
+auth_prefix = ""
+session_header = "x-opencode-session"
 priority = 90
 health_check = false
 max_concurrent = 16
+first_byte_timeout_secs = 60
+
+# Optional OpenRouter overflow (add OPENROUTER_API_KEY to ~/.config/agent-keys/.env)
+# [backends.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# priority = 100
+# health_check = false
+# max_concurrent = 16
+# extra_headers = { "HTTP-Referer" = "https://github.com/patleeman/llmgw", "X-Title" = "llmgw" }
 ```
-Lock to strictly local-only at any time with `llmgw drain openrouter`.
+Lock to strictly local-only at any time with `llmgw drain opencode-go`.
 
 ---
 
