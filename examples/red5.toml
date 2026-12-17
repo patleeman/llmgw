@@ -63,6 +63,7 @@ protocols = ["systemone"]
 routes = [
   { backend = "red5" },
   { backend = "megamac" },
+  { backend = "opencode-go", upstream_model = "deepseek-v4.1-flash" },
 ]
 
 [models."decision"]
