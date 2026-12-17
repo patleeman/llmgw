@@ -30,7 +30,7 @@ Every local client (`pi`, BB Studio `Pi` threads, Claude Code, scripts) points a
 - `POST /v1/messages` — Anthropic Messages pass-through
 - `POST /v1/embeddings` — Embeddings pass-through
 - `POST /v1/systemone` — OpenCode SystemOne decision-model pass-through (`jev-1.14`, `gemini-decision-2`, used by BB Studio Smart Queue / Decisions)
-- `POST /v1/audio/transcriptions` — Multipart speech-to-text pass-through (`transcribe` → MegaMac oMLX `Qwen3-ASR-0.6B-8bit` primary, `red5-whisper` CPU `whisper-large-v3-turbo` fallback; 100% local, 0 VRAM on `red5`)
+- `POST /v1/audio/transcriptions` — Multipart speech-to-text pass-through (`transcribe` → MegaMac oMLX `Qwen3-ASR-0.6B-8bit` primary, `red4-whisper` GTX 1050 Ti CUDA `whisper-large-v3-turbo` fallback on `100.69.111.53:8081`; 100% local, 0 CPU/VRAM on `red5`)
 - `GET /healthz` — Liveness check
 - Response headers added on every routed call: `x-llmgw-backend` and `x-llmgw-upstream-model`
 

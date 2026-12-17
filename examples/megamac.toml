@@ -20,8 +20,8 @@ max_rtt_ms = 250
 first_byte_timeout_secs = 180
 protocols = ["openai", "anthropic", "embeddings"]
 
-[backends.red5-whisper]
-base_url = "https://red5.tail5a01ec.ts.net:8081/v1"
+[backends.red4-whisper]
+base_url = "http://100.69.111.53:8081/v1"
 priority = 5
 max_concurrent = 2
 max_rtt_ms = 250
@@ -111,9 +111,9 @@ backends = ["opencode-go-systemone"]
 [models."gemini-decision-2"]
 backends = ["opencode-go-systemone"]
 
-# Speech-to-text (/v1/audio/transcriptions) — 100% local (MegaMac primary, red5 CPU Whisper fallback)
+# Speech-to-text (/v1/audio/transcriptions) — 100% local (MegaMac primary, red4 GTX 1050 Ti fallback)
 [models."transcribe"]
 routes = [
   { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-8bit" },
-  { backend = "red5-whisper", upstream_model = "whisper-large-v3-turbo" },
+  { backend = "red4-whisper", upstream_model = "whisper-large-v3-turbo" },
 ]
