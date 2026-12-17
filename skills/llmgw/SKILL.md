@@ -13,15 +13,16 @@ Every local client (`pi`, BB Studio `Pi` threads, Claude Code, scripts) points a
 
 ## Topology & Endpoints
 
-| Machine | Gateway Listen | Local Backend | Tailscale Serve Endpoint | Service Unit |
-| :--- | :--- | :--- | :--- | :--- |
-| **`red5`** (Linux) | `127.0.0.1:4000` | `llama-server` (`127.0.0.1:8080/v1`) | `https://red5.tail5a01ec.ts.net:8080/v1` | `systemd --user`: `~/.config/systemd/user/llmgw.service` |
-| **`MegaMac`** (macOS) | `127.0.0.1:4000` | `oMLX` (`127.0.0.1:8100/v1`) | `https://patricks-megamac.tail5a01ec.ts.net:8100/v1` | `launchd`: `~/Library/LaunchAgents/com.patrick.llmgw.plist` |
+| Machine | Gateway Listen | Tailnet Gateway (`/v1` only) | Local Backend | Backend Tailscale Endpoint | Service Unit |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`red5`** (Linux) | `127.0.0.1:4000` | `https://red5.tail5a01ec.ts.net:4000/v1` | `llama-server` (`127.0.0.1:8080/v1`) | `https://red5.tail5a01ec.ts.net:8080/v1` | `systemd --user`: `~/.config/systemd/user/llmgw.service` |
+| **`MegaMac`** (macOS) | `127.0.0.1:4000` | *(optional via `llmgw tailscale on`)* | `oMLX` (`127.0.0.1:8100/v1`) | `https://patricks-megamac.tail5a01ec.ts.net:8100/v1` | `launchd`: `~/Library/LaunchAgents/com.patrick.llmgw.plist` |
 
 - **Binary:** `~/.local/bin/llmgw` (both machines)
 - **Config:** `~/.config/llmgw/config.toml` (both machines)
 - **Source repo:** `/data/src/llmgw` (`red5`), `~/workingdir/src/llmgw` (`MegaMac`)
-- **Pi / BB provider:** `llmgw` in `~/.pi/agent/models.json` on both machines (`llmgw/qwen4-35b-a3b`, `llmgw/decision`)
+- **Pi / BB provider:** `llmgw` in `~/.pi/agent/models.json` on both machines (`llmgw/qwen4-35b-a3b`, `llmgw/decision`, plus OpenCode Go models)
+- **BB Studio Smart Queue / Decisions:** wired to `http://127.0.0.1:4000/v1/systemone` (`jev-1.14`, fallback `pi/llmgw/decision`)
 
 ### Supported Pass-Through APIs
 - `GET /v1/models` — merged list of currently routable models
@@ -119,6 +120,14 @@ health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 60
 
+[backends.opencode-go-systemone]
+base_url = "https://opencode.ai/inference/go/systemone/v1"
+api_key_env = "OPENCODE_GO_API_KEY"
+priority = 90
+health_check = false
+max_concurrent = 16
+first_byte_timeout_secs = 10
+
 # Optional OpenRouter overflow (add OPENROUTER_API_KEY to ~/.config/agent-keys/.env)
 # [backends.openrouter]
 # base_url = "https://openrouter.ai/api/v1"
@@ -151,6 +160,7 @@ launchctl kickstart -k gui/$(id -u)/com.patrick.llmgw
 ### Rebuilding After Code Changes
 ```bash
 cd /data/src/llmgw   # or ~/workingdir/src/llmgw on MegaMac
-git pull && cargo build --release && cp target/release/llmgw ~/.local/bin/llmgw
+git pull && cargo build --release
+install -m 755 target/release/llmgw ~/.local/bin/llmgw.new && mv -f ~/.local/bin/llmgw.new ~/.local/bin/llmgw
 # then restart systemd (red5) or launchctl kickstart (MegaMac)
 ```
