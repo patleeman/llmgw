@@ -65,6 +65,9 @@ routes = [
   { backend = "red5" },
 ]
 
+[models."qwen3.8-flash-next"]
+backends = ["megamac"]
+
 [models."decision"]
 routes = [
   { backend = "megamac", upstream_model = "qwen4-35b-a3b", default_extra_body = { chat_template_kwargs = { enable_thinking = false }, temperature = 0.2 } },
