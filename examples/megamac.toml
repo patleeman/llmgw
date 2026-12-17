@@ -114,6 +114,6 @@ backends = ["opencode-go-systemone"]
 # Speech-to-text (/v1/audio/transcriptions) — 100% local (MegaMac primary, red5 CPU Whisper fallback)
 [models."transcribe"]
 routes = [
-  { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-Q8_0" },
+  { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-8bit" },
   { backend = "red5-whisper", upstream_model = "whisper-large-v3-turbo" },
 ]
