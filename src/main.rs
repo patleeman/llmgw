@@ -10,6 +10,7 @@ use serde_json::Value;
 use state::AppState;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tracing::info;
 
@@ -44,7 +45,15 @@ enum Commands {
     /// List currently routable model IDs
     Models,
     /// Drain a backend so traffic shifts cleanly to other healthy nodes
-    Drain { node: String },
+    Drain {
+        node: String,
+        /// Wait until all in-flight requests on this backend finish
+        #[arg(long)]
+        wait: bool,
+        /// Max seconds to wait when `--wait` is set
+        #[arg(long, default_value_t = 120)]
+        timeout_secs: u64,
+    },
     /// Re-enable a drained backend
     Undrain { node: String },
     /// Hot-reload config.toml on the running daemon
@@ -72,6 +81,51 @@ enum TailscaleAction {
     },
     /// Show current `tailscale serve status`
     Status,
+}
+
+fn admin_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("failed to build admin client")
+}
+
+async fn check_json_response(resp: reqwest::Response) -> Result<Value> {
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    let val: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+        serde_json::json!({ "ok": status.is_success(), "error": text })
+    });
+    if !status.is_success() || val.get("ok") == Some(&Value::Bool(false)) {
+        let msg = val
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or(&text);
+        anyhow::bail!("llmgw returned HTTP {}: {}", status.as_u16(), msg);
+    }
+    Ok(val)
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    info!("shutdown signal received, draining active streams");
 }
 
 #[tokio::main]
@@ -102,17 +156,18 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to bind {listen_addr}"))?;
 
             info!(%listen_addr, config = %cfg_path.display(), "llmgw listening");
-            axum::serve(listener, app).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
         }
         Commands::Status { json } => {
-            let client = reqwest::Client::new();
-            let resp: Value = client
+            let client = admin_client();
+            let raw = client
                 .get(format!("{}/admin/status", cli.url.trim_end_matches('/')))
                 .send()
                 .await
-                .context("failed to reach llmgw daemon (is `llmgw serve` running?)")?
-                .json()
-                .await?;
+                .context("failed to reach llmgw daemon (is `llmgw serve` running?)")?;
+            let resp = check_json_response(raw).await?;
 
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -120,7 +175,7 @@ async fn main() -> Result<()> {
             }
 
             println!(
-                "{:<14} {:<18} {:<5} {:<8} {:<7} {:<8} {}",
+                "{:<22} {:<18} {:<5} {:<8} {:<7} {:<8} {}",
                 "BACKEND", "STATUS", "PRIO", "INFLIGHT", "RTT", "REQS", "URL"
             );
             if let Some(arr) = resp.get("backends").and_then(|b| b.as_array()) {
@@ -140,7 +195,7 @@ async fn main() -> Result<()> {
                     let reqs = b["total_requests"].as_u64().unwrap_or(0);
                     let url = b["base_url"].as_str().unwrap_or("-");
                     println!(
-                        "{:<14} {:<18} {:<5} {:<8} {:<7} {:<8} {}",
+                        "{:<22} {:<18} {:<5} {:<8} {:<7} {:<8} {}",
                         name, status, prio, inflight, rtt, reqs, url
                     );
                 }
@@ -159,14 +214,13 @@ async fn main() -> Result<()> {
             }
         }
         Commands::Models => {
-            let client = reqwest::Client::new();
-            let resp: Value = client
+            let client = admin_client();
+            let raw = client
                 .get(format!("{}/v1/models", cli.url.trim_end_matches('/')))
                 .send()
                 .await
-                .context("failed to reach llmgw daemon")?
-                .json()
-                .await?;
+                .context("failed to reach llmgw daemon")?;
+            let resp = check_json_response(raw).await?;
             if let Some(arr) = resp.get("data").and_then(|d| d.as_array()) {
                 for item in arr {
                     if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -175,37 +229,67 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Drain { node } => {
-            let client = reqwest::Client::new();
-            let resp: Value = client
-                .post(format!("{}/admin/drain/{node}", cli.url.trim_end_matches('/')))
+        Commands::Drain {
+            node,
+            wait,
+            timeout_secs,
+        } => {
+            let client = admin_client();
+            let base = cli.url.trim_end_matches('/');
+            let raw = client
+                .post(format!("{base}/admin/drain/{node}"))
                 .send()
                 .await
-                .context("failed to reach llmgw daemon")?
-                .json()
-                .await?;
+                .context("failed to reach llmgw daemon")?;
+            let mut resp = check_json_response(raw).await?;
+
+            if wait {
+                let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+                loop {
+                    let st_raw = client
+                        .get(format!("{base}/admin/status"))
+                        .send()
+                        .await
+                        .context("failed to poll llmgw status while draining")?;
+                    let st = check_json_response(st_raw).await?;
+                    let inflight = st
+                        .get("backends")
+                        .and_then(|b| b.as_array())
+                        .and_then(|arr| arr.iter().find(|x| x["name"].as_str() == Some(&node)))
+                        .and_then(|x| x["in_flight"].as_u64())
+                        .unwrap_or(0);
+                    if inflight == 0 {
+                        resp["in_flight"] = Value::from(0);
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out after {timeout_secs}s waiting for `{node}` to drain ({inflight} still in flight)"
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Undrain { node } => {
-            let client = reqwest::Client::new();
-            let resp: Value = client
+            let client = admin_client();
+            let raw = client
                 .post(format!("{}/admin/undrain/{node}", cli.url.trim_end_matches('/')))
                 .send()
                 .await
-                .context("failed to reach llmgw daemon")?
-                .json()
-                .await?;
+                .context("failed to reach llmgw daemon")?;
+            let resp = check_json_response(raw).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Reload => {
-            let client = reqwest::Client::new();
-            let resp: Value = client
+            let client = admin_client();
+            let raw = client
                 .post(format!("{}/admin/reload", cli.url.trim_end_matches('/')))
                 .send()
                 .await
-                .context("failed to reach llmgw daemon")?
-                .json()
-                .await?;
+                .context("failed to reach llmgw daemon")?;
+            let resp = check_json_response(raw).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Commands::Tailscale { action } => {

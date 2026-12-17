@@ -1,12 +1,13 @@
 [package]
 name = "llmgw"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Lightweight local-first LLM inference gateway & CLI with LAN-latency gating, KV-cache stickiness, primary/overflow routing, and cloud fallback."
 license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
+arc-swap = "1.7"
 axum = "0.8"
 blake3 = "1.8"
 bytes = "1.10"
@@ -16,7 +17,7 @@ futures-util = "0.3"
 http = "1.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 tokio = { version = "1.44", features = ["full"] }
 toml = "0.8"
 tracing = "0.1"

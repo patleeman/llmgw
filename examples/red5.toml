@@ -2,19 +2,23 @@ listen = "127.0.0.1:4000"
 health_interval_secs = 10
 sticky_ttl_secs = 900
 circuit_breaker_secs = 30
+max_body_bytes = 67108864
+stream_idle_timeout_secs = 120
 
 [backends.red5]
 base_url = "http://127.0.0.1:8080/v1"
 priority = 1
 max_concurrent = 1
-first_byte_timeout_secs = 30
+first_byte_timeout_secs = 180
+protocols = ["openai", "anthropic", "embeddings"]
 
 [backends.megamac]
 base_url = "https://patricks-megamac.tail5a01ec.ts.net:8100/v1"
 priority = 2
 max_concurrent = 1
 max_rtt_ms = 250
-first_byte_timeout_secs = 60
+first_byte_timeout_secs = 180
+protocols = ["openai", "anthropic", "embeddings"]
 
 [backends.opencode-go]
 base_url = "https://opencode.ai/inference/go/openai/v1"
@@ -24,6 +28,7 @@ priority = 90
 health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 60
+protocols = ["openai", "embeddings"]
 
 [backends.opencode-go-anthropic]
 base_url = "https://opencode.ai/inference/go/anthropic/v1"
@@ -35,6 +40,7 @@ priority = 90
 health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 60
+protocols = ["anthropic"]
 
 [backends.opencode-go-systemone]
 base_url = "https://opencode.ai/inference/go/systemone/v1"
@@ -43,6 +49,7 @@ priority = 90
 health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 10
+protocols = ["systemone"]
 
 [models."qwen4-35b-a3b"]
 routes = [

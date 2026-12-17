@@ -1,7 +1,7 @@
-use crate::config::{load_config, resolve_api_key};
+use crate::config::load_config;
 use crate::state::{compute_sticky_key, AppState, BackendRuntime};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -9,24 +9,73 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::OwnedSemaphorePermit;
 use tracing::{info, warn};
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
+    let max_body_bytes = state.current_snapshot().config.max_body_bytes;
+
+    let v1_routes = Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(proxy_chat_completions))
         .route("/v1/messages", post(proxy_messages))
         .route("/v1/embeddings", post(proxy_embeddings))
         .route("/v1/systemone", post(proxy_systemone))
+        .layer(DefaultBodyLimit::max(max_body_bytes));
+
+    let admin_routes = Router::new()
+        .route("/healthz", get(healthz))
         .route("/admin/status", get(admin_status))
         .route("/admin/drain/{node}", post(admin_drain))
         .route("/admin/undrain/{node}", post(admin_undrain))
         .route("/admin/reload", post(admin_reload))
+        .layer(DefaultBodyLimit::max(64 * 1024));
+
+    Router::new()
+        .merge(v1_routes)
+        .merge(admin_routes)
         .with_state(state)
+}
+
+fn reject_browser_csrf(headers: &HeaderMap, is_anthropic: bool) -> Option<Response> {
+    if headers.contains_key("origin") {
+        return Some(protocol_error(
+            StatusCode::FORBIDDEN,
+            "invalid_request_error",
+            "Cross-origin browser requests are not permitted",
+            is_anthropic,
+        ));
+    }
+    None
+}
+
+fn protocol_error(
+    status: StatusCode,
+    err_type: &str,
+    message: &str,
+    is_anthropic: bool,
+) -> Response {
+    let body = if is_anthropic {
+        json!({
+            "type": "error",
+            "error": {
+                "type": err_type,
+                "message": message
+            }
+        })
+    } else {
+        json!({
+            "error": {
+                "type": err_type,
+                "message": message
+            }
+        })
+    };
+    (status, Json(body)).into_response()
 }
 
 async fn healthz() -> impl IntoResponse {
@@ -53,53 +102,85 @@ async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }))
 }
 
-async fn admin_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
     let backends = state.status_snapshots();
     let models = state.routable_models();
-    let sticky_entries = state.sticky.read().unwrap().len();
+    let sticky_entries = state.sticky.lock().unwrap_or_else(|e| e.into_inner()).len();
     Json(json!({
         "backends": backends,
         "routable_models": models,
         "sticky_entries": sticky_entries,
     }))
+    .into_response()
 }
 
 async fn admin_drain(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(node): Path<String>,
-) -> impl IntoResponse {
-    if state.set_drained(&node, true) {
-        info!(backend = %node, "backend drained");
-        (StatusCode::OK, Json(json!({ "ok": true, "backend": node, "drained": true })))
+) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
+    if let Some(in_flight) = state.set_drained(&node, true) {
+        info!(backend = %node, in_flight, "backend drained");
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "backend": node, "drained": true, "in_flight": in_flight })),
+        )
+            .into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("unknown backend `{node}`") })))
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("unknown backend `{node}`") })),
+        )
+            .into_response()
     }
 }
 
 async fn admin_undrain(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path(node): Path<String>,
-) -> impl IntoResponse {
-    if state.set_drained(&node, false) {
-        info!(backend = %node, "backend undrained");
-        (StatusCode::OK, Json(json!({ "ok": true, "backend": node, "drained": false })))
+) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
+    if let Some(in_flight) = state.set_drained(&node, false) {
+        info!(backend = %node, in_flight, "backend undrained");
+        (
+            StatusCode::OK,
+            Json(json!({ "ok": true, "backend": node, "drained": false, "in_flight": in_flight })),
+        )
+            .into_response()
     } else {
-        (StatusCode::NOT_FOUND, Json(json!({ "ok": false, "error": format!("unknown backend `{node}`") })))
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("unknown backend `{node}`") })),
+        )
+            .into_response()
     }
 }
 
-async fn admin_reload(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn admin_reload(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
     match load_config(&state.config_path) {
         Ok(new_cfg) => {
             state.reload_config(new_cfg);
             crate::health::probe_all_once(state.clone()).await;
             info!("reloaded config");
-            (StatusCode::OK, Json(json!({ "ok": true })))
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": format!("{err:#}") })),
-        ),
+        )
+            .into_response(),
     }
 }
 
@@ -108,7 +189,7 @@ async fn proxy_chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_post(state, "/chat/completions", headers, body).await
+    proxy_post(state, "/chat/completions", "openai", headers, body).await
 }
 
 async fn proxy_messages(
@@ -116,7 +197,7 @@ async fn proxy_messages(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_post(state, "/messages", headers, body).await
+    proxy_post(state, "/messages", "anthropic", headers, body).await
 }
 
 async fn proxy_embeddings(
@@ -124,7 +205,7 @@ async fn proxy_embeddings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_post(state, "/embeddings", headers, body).await
+    proxy_post(state, "/embeddings", "embeddings", headers, body).await
 }
 
 async fn proxy_systemone(
@@ -132,18 +213,22 @@ async fn proxy_systemone(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    proxy_post(state, "/systemone", headers, body).await
+    proxy_post(state, "/systemone", "systemone", headers, body).await
 }
 
 struct InFlightGuard {
     rt: Arc<BackendRuntime>,
+    _permit: OwnedSemaphorePermit,
 }
 
 impl InFlightGuard {
-    fn acquire(rt: Arc<BackendRuntime>) -> Self {
+    fn acquire_with_permit(rt: Arc<BackendRuntime>, permit: OwnedSemaphorePermit) -> Self {
         rt.in_flight.fetch_add(1, Ordering::Relaxed);
         rt.total_requests.fetch_add(1, Ordering::Relaxed);
-        Self { rt }
+        Self {
+            rt,
+            _permit: permit,
+        }
     }
 }
 
@@ -156,163 +241,260 @@ impl Drop for InFlightGuard {
 async fn proxy_post(
     state: Arc<AppState>,
     subpath: &str,
+    protocol: &str,
     incoming_headers: HeaderMap,
     raw_body: Bytes,
 ) -> Response {
+    let is_anthropic = protocol == "anthropic";
+
+    if let Some(resp) = reject_browser_csrf(&incoming_headers, is_anthropic) {
+        return resp;
+    }
+
+    // Require JSON content-type when supplied (blocks browser `text/plain` simple-POST CSRF).
+    if let Some(ct) = incoming_headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+    {
+        if !ct.to_ascii_lowercase().starts_with("application/json") {
+            return protocol_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "invalid_request_error",
+                "Content-Type must be application/json",
+                is_anthropic,
+            );
+        }
+    }
+
     let Ok(parsed) = serde_json::from_slice::<Value>(&raw_body) else {
-        return (
+        return protocol_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": "Request body must be valid JSON" } })),
-        )
-            .into_response();
+            "invalid_request_error",
+            "Request body must be valid JSON",
+            is_anthropic,
+        );
     };
 
     let Some(requested_model) = parsed.get("model").and_then(|m| m.as_str()).map(String::from)
     else {
-        return (
+        return protocol_error(
             StatusCode::BAD_REQUEST,
-            Json(json!({ "error": { "message": "Missing required `model` field" } })),
-        )
-            .into_response();
+            "invalid_request_error",
+            "Missing required `model` field",
+            is_anthropic,
+        );
     };
 
-    let sticky_key = compute_sticky_key(&parsed);
-    let candidates = state.select_candidates(&requested_model, sticky_key.as_deref());
+    let client_session = incoming_headers
+        .get("x-opencode-session")
+        .or_else(|| incoming_headers.get("x-session-id"))
+        .and_then(|v| v.to_str().ok());
+
+    let sticky_key = compute_sticky_key(&parsed, client_session);
+    let snap = state.current_snapshot();
+    let sticky_ttl_secs = snap.config.sticky_ttl_secs;
+    let stream_idle_timeout = Duration::from_secs(snap.config.stream_idle_timeout_secs.max(5));
+
+    let candidates = state.select_candidates(&requested_model, protocol, sticky_key.as_deref());
 
     if candidates.is_empty() {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({
-                "error": {
-                    "message": format!("No healthy backend available for model `{requested_model}`"),
-                    "type": "llmgw_no_backend"
-                }
-            })),
-        )
-            .into_response();
+        let model_known = snap.config.models.contains_key(&requested_model);
+        let (status, err_type, msg) = if model_known {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "llmgw_no_backend",
+                format!(
+                    "No healthy backend supporting `{protocol}` is available for model `{requested_model}`"
+                ),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                "model_not_found",
+                format!("Unknown or unavailable model `{requested_model}`"),
+            )
+        };
+        return protocol_error(status, err_type, &msg, is_anthropic);
     }
 
     let mut last_err = String::from("all backends failed");
+    let mut last_status = StatusCode::BAD_GATEWAY;
 
-    for cand in candidates {
-        let bcfg_opt = state.config.read().unwrap().backends.get(&cand.backend).cloned();
-        let rt_opt = state.runtimes.read().unwrap().get(&cand.backend).cloned();
-        let (Some(bcfg), Some(rt)) = (bcfg_opt, rt_opt) else {
-            continue;
-        };
+    // Two-pass dispatch:
+    // Pass 0: atomically try to claim a free semaphore permit without waiting (true overflow!).
+    // Pass 1: if all candidates were saturated on Pass 0, queue on the best available candidate.
+    let mut attempted = HashSet::new();
 
-        let guard = InFlightGuard::acquire(rt);
-        let url = format!("{}{}", bcfg.base_url.trim_end_matches('/'), subpath);
-
-        // Patch `model` and merge `default_extra_body` (only when caller didn't specify a key)
-        let outbound_body = prepare_outbound_body(
-            &parsed,
-            &cand.upstream_model,
-            cand.default_extra_body.as_ref(),
-        );
-
-        // Do NOT set reqwest's `.timeout(...)` here because reqwest applies it to the
-        // entire response body, which would kill long-running SSE streams mid-generation.
-        // Instead, wrap `req.send()` in `tokio::time::timeout` below so
-        // `first_byte_timeout_secs` applies strictly to headers / time-to-first-byte.
-        let mut req = state
-            .http_client
-            .post(&url)
-            .header("content-type", "application/json")
-            .body(outbound_body);
-
-        // Pass through Anthropic & session headers if present from client (Pi / Claude Code / Codex)
-        for passthrough in [
-            "anthropic-version",
-            "anthropic-beta",
-            "x-opencode-session",
-            "x-session-id",
-        ] {
-            if let Some(val) = incoming_headers.get(passthrough) {
-                req = req.header(passthrough, val);
+    for pass in 0..2 {
+        for cand in &candidates {
+            if attempted.contains(&cand.backend) {
+                continue;
             }
-        }
-
-        // If backend expects a stable session header (e.g. OpenCode Go `x-opencode-session`)
-        // and the caller didn't supply one, forward our stable conversation sticky key.
-        if let Some(ref sh) = bcfg.session_header {
-            if incoming_headers.get(sh.as_str()).is_none() {
-                let sid = sticky_key
-                    .as_deref()
-                    .map(|k| format!("llmgw-{k}"))
-                    .unwrap_or_else(|| "llmgw-default".to_string());
-                req = req.header(sh, sid);
+            let rt = cand.runtime.clone();
+            // Re-validate drain/availability right before dispatch (prevents stale failover to drained node).
+            if !rt.is_available() {
+                continue;
             }
-        }
 
-        if let Some(key) = resolve_api_key(&bcfg) {
-            req = req.header(&bcfg.auth_header, format!("{}{}", bcfg.auth_prefix, key));
-        }
-        for (k, v) in &bcfg.extra_headers {
-            req = req.header(k, v);
-        }
-
-        let send_res = tokio::time::timeout(
-            Duration::from_secs(bcfg.first_byte_timeout_secs),
-            req.send(),
-        )
-        .await;
-
-        match send_res {
-            Ok(Ok(resp)) => {
-                let status = resp.status();
-                if matches!(
-                    status,
-                    reqwest::StatusCode::BAD_GATEWAY
-                        | reqwest::StatusCode::SERVICE_UNAVAILABLE
-                        | reqwest::StatusCode::GATEWAY_TIMEOUT
-                ) {
-                    last_err = format!("{} returned HTTP {}", cand.backend, status);
-                    warn!(backend = %cand.backend, %status, "pre-stream failover triggered");
-                    state.trip_circuit_breaker(&cand.backend, last_err.clone());
-                    continue;
+            let permit = if pass == 0 {
+                match rt.semaphore.clone().try_acquire_owned() {
+                    Ok(p) => p,
+                    Err(_) => continue,
                 }
-
-                if let Some(ref sk) = sticky_key {
-                    state.record_sticky(sk.clone(), cand.backend.clone());
+            } else {
+                match tokio::time::timeout(
+                    Duration::from_secs(rt.config.first_byte_timeout_secs),
+                    rt.semaphore.clone().acquire_owned(),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => p,
+                    _ => continue,
                 }
+            };
 
-                info!(
-                    model = %requested_model,
-                    upstream_model = %cand.upstream_model,
-                    backend = %cand.backend,
-                    status = %status.as_u16(),
-                    "routed request"
-                );
+            // Re-check after waiting for permit on Pass 1
+            if !rt.is_available() {
+                drop(permit);
+                continue;
+            }
 
-                return build_streaming_response(resp, &cand.backend, &cand.upstream_model, guard);
+            attempted.insert(cand.backend.clone());
+            let guard = InFlightGuard::acquire_with_permit(rt.clone(), permit);
+            let url = format!("{}{}", rt.config.base_url.trim_end_matches('/'), subpath);
+
+            // Fast-path zero-copy forwarding when no model rewrite or default merging is needed.
+            let outbound_body: Bytes = if cand.upstream_model == requested_model
+                && cand.default_extra_body.is_none()
+            {
+                raw_body.clone()
+            } else {
+                Bytes::from(prepare_outbound_body(
+                    &parsed,
+                    &cand.upstream_model,
+                    cand.default_extra_body.as_ref(),
+                ))
+            };
+
+            // Do NOT set reqwest's `.timeout(...)` here because reqwest applies it to the
+            // entire response body, which would kill long-running SSE streams mid-generation.
+            let mut req = state
+                .http_client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(outbound_body);
+
+            // Pass through Anthropic headers only when calling Anthropic endpoints
+            if is_anthropic {
+                for passthrough in ["anthropic-version", "anthropic-beta"] {
+                    if let Some(val) = incoming_headers.get(passthrough) {
+                        req = req.header(passthrough, val);
+                    }
+                }
             }
-            Ok(Err(err)) => {
-                last_err = format!("{} error: {}", cand.backend, err);
-                warn!(backend = %cand.backend, %err, "backend request failed, failing over");
-                state.trip_circuit_breaker(&cand.backend, last_err.clone());
+
+            // Forward or generate session header ONLY for backends configured to receive one.
+            if let Some(ref sh) = rt.config.session_header {
+                if let Some(val) = incoming_headers.get(sh.as_str()) {
+                    req = req.header(sh, val);
+                } else if let Some(ref sk) = sticky_key {
+                    req = req.header(sh, format!("llmgw-{sk}"));
+                }
             }
-            Err(_) => {
-                last_err = format!(
-                    "{} timed out after {}s waiting for response headers",
-                    cand.backend, bcfg.first_byte_timeout_secs
+
+            if let Some(ref key) = rt.resolved_api_key {
+                req = req.header(
+                    &rt.config.auth_header,
+                    format!("{}{}", rt.config.auth_prefix, key),
                 );
-                warn!(backend = %cand.backend, timeout_secs = bcfg.first_byte_timeout_secs, "first-byte timeout, failing over");
-                state.trip_circuit_breaker(&cand.backend, last_err.clone());
+            }
+            for (k, v) in &rt.config.extra_headers {
+                req = req.header(k, v);
+            }
+
+            let started = Instant::now();
+            let send_res = tokio::time::timeout(
+                Duration::from_secs(rt.config.first_byte_timeout_secs),
+                req.send(),
+            )
+            .await;
+
+            match send_res {
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    let code = status.as_u16();
+                    let is_retryable = matches!(code, 429 | 500 | 502 | 503 | 504 | 529);
+
+                    if is_retryable {
+                        last_err = format!("{} returned HTTP {}", cand.backend, code);
+                        last_status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
+                        warn!(backend = %cand.backend, status = code, "pre-stream failover triggered");
+                        // Only trip backend-wide breaker on 502/503/504 (not per-model 429 rate limits).
+                        if matches!(code, 502 | 503 | 504) {
+                            state.trip_circuit_breaker(&rt, last_err.clone());
+                        }
+                        continue;
+                    }
+
+                    // Only record sticky affinity on 2xx success for sticky-eligible (local) backends!
+                    if status.is_success() && rt.config.allow_sticky() {
+                        if let Some(ref sk) = sticky_key {
+                            state.record_sticky(sk.clone(), cand.backend.clone(), sticky_ttl_secs);
+                        }
+                    }
+
+                    info!(
+                        model = %requested_model,
+                        upstream_model = %cand.upstream_model,
+                        backend = %cand.backend,
+                        status = code,
+                        ttfb_ms = started.elapsed().as_millis() as u64,
+                        "routed request"
+                    );
+
+                    return build_streaming_response(
+                        resp,
+                        cand.backend.clone(),
+                        cand.upstream_model.clone(),
+                        guard,
+                        stream_idle_timeout,
+                    );
+                }
+                Ok(Err(err)) => {
+                    last_err = format!("{} transport error", cand.backend);
+                    last_status = StatusCode::BAD_GATEWAY;
+                    warn!(backend = %cand.backend, %err, "backend request failed, failing over");
+                    if err.is_connect() || err.is_timeout() {
+                        state.trip_circuit_breaker(&rt, format!("{err}"));
+                    }
+                }
+                Err(_) => {
+                    last_err = format!(
+                        "{} timed out after {}s waiting for response headers",
+                        cand.backend, rt.config.first_byte_timeout_secs
+                    );
+                    last_status = StatusCode::GATEWAY_TIMEOUT;
+                    warn!(
+                        backend = %cand.backend,
+                        timeout_secs = rt.config.first_byte_timeout_secs,
+                        "first-byte timeout, failing over"
+                    );
+                    // Only trip breaker on timeout for non-health-checked (cloud) backends;
+                    // local backends may simply be prefilling a huge prompt.
+                    if !rt.config.health_check {
+                        state.trip_circuit_breaker(&rt, last_err.clone());
+                    }
+                }
             }
         }
     }
 
-    (
-        StatusCode::BAD_GATEWAY,
-        Json(json!({
-            "error": {
-                "message": format!("All backends failed for `{requested_model}`: {last_err}"),
-                "type": "llmgw_upstream_failed"
-            }
-        })),
+    protocol_error(
+        last_status,
+        "llmgw_upstream_failed",
+        &format!("All backends failed for `{requested_model}`: {last_err}"),
+        is_anthropic,
     )
-        .into_response()
 }
 
 fn prepare_outbound_body(
@@ -322,7 +504,10 @@ fn prepare_outbound_body(
 ) -> Vec<u8> {
     let mut next = parsed.clone();
     if let Some(obj) = next.as_object_mut() {
-        obj.insert("model".to_string(), Value::String(upstream_model.to_string()));
+        obj.insert(
+            "model".to_string(),
+            Value::String(upstream_model.to_string()),
+        );
         if let Some(defaults) = default_extra_body {
             merge_defaults(obj, defaults);
         }
@@ -330,7 +515,7 @@ fn prepare_outbound_body(
     serde_json::to_vec(&next).unwrap_or_default()
 }
 
-/// Deep-merge defaults into `target` without overwriting caller-supplied fields.
+/// Deep-merge defaults into `target` without overwriting caller-supplied non-null fields.
 fn merge_defaults(
     target: &mut serde_json::Map<String, Value>,
     defaults: &serde_json::Map<String, Value>,
@@ -340,7 +525,7 @@ fn merge_defaults(
             (Some(Value::Object(t_obj)), Value::Object(d_obj)) => {
                 merge_defaults(t_obj, d_obj);
             }
-            (None, _) => {
+            (Some(Value::Null), _) | (None, _) => {
                 target.insert(k.clone(), v.clone());
             }
             _ => {}
@@ -348,50 +533,181 @@ fn merge_defaults(
     }
 }
 
+fn collect_hop_by_hop(headers: &reqwest::header::HeaderMap) -> HashSet<String> {
+    let mut drop_set: HashSet<String> = [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "content-length",
+        "set-cookie",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    for val in headers.get_all("connection") {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim().to_ascii_lowercase();
+                if !t.is_empty() {
+                    drop_set.insert(t);
+                }
+            }
+        }
+    }
+    drop_set
+}
+
 fn build_streaming_response(
     resp: reqwest::Response,
-    backend_name: &str,
-    upstream_model: &str,
+    backend_name: String,
+    upstream_model: String,
     guard: InFlightGuard,
+    idle_timeout: Duration,
 ) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
+    let hop_by_hop = collect_hop_by_hop(resp.headers());
 
     for (k, v) in resp.headers() {
-        let name_str = k.as_str();
-        // Skip hop-by-hop headers
-        if matches!(
-            name_str,
-            "transfer-encoding" | "connection" | "keep-alive" | "content-length"
-        ) {
+        let name_lower = k.as_str().to_ascii_lowercase();
+        if hop_by_hop.contains(&name_lower) || name_lower.starts_with("x-llmgw-") {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
-            HeaderName::from_bytes(name_str.as_bytes()),
+            HeaderName::from_bytes(k.as_str().as_bytes()),
             HeaderValue::from_bytes(v.as_bytes()),
         ) {
             builder = builder.header(hn, hv);
         }
     }
 
-    if let Ok(hv) = HeaderValue::from_str(backend_name) {
+    if let Ok(hv) = HeaderValue::from_str(&backend_name) {
         builder = builder.header("x-llmgw-backend", hv);
     }
-    if let Ok(hv) = HeaderValue::from_str(upstream_model) {
+    if let Ok(hv) = HeaderValue::from_str(&upstream_model) {
         builder = builder.header("x-llmgw-upstream-model", hv);
     }
 
-    // Keep `guard` alive for the entire duration of the streamed response body!
+    // Keep `guard` (in_flight + semaphore permit) alive for the full streamed body,
+    // and enforce a per-chunk idle timeout so wedged/sleeping upstreams never leak slots.
     let byte_stream = resp.bytes_stream().map_err(std::io::Error::other);
     let guarded_stream = futures_util::stream::unfold(
-        (Box::pin(byte_stream), guard),
-        |(mut s, g)| async move {
+        (Box::pin(byte_stream), guard, backend_name, idle_timeout),
+        |(mut s, g, bname, idle)| async move {
             use futures_util::StreamExt;
-            s.next().await.map(|item| (item, (s, g)))
+            match tokio::time::timeout(idle, s.next()).await {
+                Ok(Some(Ok(chunk))) => Some((Ok(chunk), (s, g, bname, idle))),
+                Ok(Some(Err(err))) => {
+                    warn!(backend = %bname, %err, "upstream stream error mid-response");
+                    Some((Err(err), (s, g, bname, idle)))
+                }
+                Ok(None) => None,
+                Err(_) => {
+                    warn!(
+                        backend = %bname,
+                        idle_secs = idle.as_secs(),
+                        "upstream stream idle timeout; releasing slot"
+                    );
+                    Some((
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "upstream stream idle timeout",
+                        )),
+                        (s, g, bname, idle),
+                    ))
+                }
+            }
         },
     );
 
     builder
         .body(Body::from_stream(guarded_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use axum::http::Request;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    #[test]
+    fn preserve_order_keeps_json_schema_key_order_intact() {
+        let raw = r#"{"model":"decision","response_format":{"schema":{"properties":{"reasoning":{"type":"string"},"answer":{"type":"string"}}}}}"#;
+        let parsed: Value = serde_json::from_str(raw).unwrap();
+        let out = String::from_utf8(prepare_outbound_body(&parsed, "qwen4-35b-a3b", None)).unwrap();
+        let r_pos = out.find("\"reasoning\"").unwrap();
+        let a_pos = out.find("\"answer\"").unwrap();
+        assert!(r_pos < a_pos, "expected reasoning before answer in: {out}");
+    }
+
+    #[tokio::test]
+    async fn accepts_bodies_larger_than_2mib_and_blocks_browser_csrf() {
+        let cfg: Config = toml::from_str(
+            r#"
+listen = "127.0.0.1:4000"
+max_body_bytes = 8388608
+[backends.local]
+base_url = "http://127.0.0.1:59999/v1"
+health_check = false
+"#,
+        )
+        .unwrap();
+        let state = Arc::new(AppState::new(PathBuf::from("/tmp/test.toml"), cfg));
+        let app = build_router(state);
+
+        // 3 MiB JSON body (would have failed Axum's 2 MiB default with 413) -> reaches model lookup (404, not 413)
+        let big_pad = "a".repeat(3 * 1024 * 1024);
+        let big_json = format!(r#"{{"model":"nonexistent","pad":"{big_pad}"}}"#);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(big_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Cross-origin browser request rejected with 403
+        let csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/drain/local")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        // Non-JSON Content-Type rejected with 415
+        let ct = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "text/plain")
+                    .body(Body::from(r#"{"model":"x"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    }
 }
