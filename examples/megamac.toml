@@ -20,6 +20,14 @@ max_rtt_ms = 250
 first_byte_timeout_secs = 180
 protocols = ["openai", "anthropic", "embeddings"]
 
+[backends.red5-whisper]
+base_url = "https://red5.tail5a01ec.ts.net:8081/v1"
+priority = 5
+max_concurrent = 2
+max_rtt_ms = 250
+first_byte_timeout_secs = 60
+protocols = ["audio"]
+
 [backends.opencode-go]
 base_url = "https://opencode.ai/inference/go/openai/v1"
 api_key_env = "OPENCODE_GO_API_KEY"
@@ -50,15 +58,6 @@ health_check = false
 max_concurrent = 16
 first_byte_timeout_secs = 10
 protocols = ["systemone"]
-
-[backends.opencode-inference]
-base_url = "https://opencode.ai/inference/openai/v1"
-api_key_env = "OPENCODE_GO_API_KEY"
-priority = 90
-health_check = false
-max_concurrent = 16
-first_byte_timeout_secs = 60
-protocols = ["audio"]
 
 [models."qwen4-35b-a3b"]
 routes = [
@@ -112,9 +111,9 @@ backends = ["opencode-go-systemone"]
 [models."gemini-decision-2"]
 backends = ["opencode-go-systemone"]
 
-# Speech-to-text (/v1/audio/transcriptions)
+# Speech-to-text (/v1/audio/transcriptions) — 100% local (MegaMac primary, red5 CPU Whisper fallback)
 [models."transcribe"]
 routes = [
   { backend = "megamac", upstream_model = "Qwen3-ASR-0.6B-Q8_0" },
-  { backend = "opencode-inference", upstream_model = "whisper-large-v3-turbo" },
+  { backend = "red5-whisper", upstream_model = "whisper-large-v3-turbo" },
 ]
