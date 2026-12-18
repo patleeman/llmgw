@@ -1,4 +1,5 @@
 use crate::config::{resolve_api_key, BackendConfig, Config, RouteTarget};
+use crate::stats::{default_stats_path, StatsStore};
 use arc_swap::ArcSwap;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -146,6 +147,7 @@ pub struct AppState {
     pub config_path: PathBuf,
     pub snapshot: ArcSwap<RoutingSnapshot>,
     pub sticky: Mutex<HashMap<String, StickyEntry>>,
+    pub stats: Arc<StatsStore>,
     pub http_client: reqwest::Client,
 }
 
@@ -163,10 +165,25 @@ pub struct ResolvedCandidate {
 
 impl AppState {
     pub fn new(config_path: PathBuf, cfg: Config) -> Self {
+        Self::new_with_persistence(config_path, cfg, false)
+    }
+
+    pub fn new_persistent(config_path: PathBuf, cfg: Config) -> Self {
+        Self::new_with_persistence(config_path, cfg, true)
+    }
+
+    fn new_with_persistence(config_path: PathBuf, cfg: Config, persist_stats: bool) -> Self {
         let mut runtimes = BTreeMap::new();
         for (name, bcfg) in &cfg.backends {
             runtimes.insert(name.clone(), Arc::new(BackendRuntime::new(bcfg.clone())));
         }
+
+        let stats_path = if persist_stats {
+            Some(cfg.stats_path.clone().unwrap_or_else(default_stats_path))
+        } else {
+            None
+        };
+        let stats = StatsStore::open(stats_path);
 
         // Disable automatic redirects so custom auth headers (e.g. `x-api-key`) and prompts
         // can never be replayed cross-origin on 307/308.
@@ -186,6 +203,7 @@ impl AppState {
                 runtimes,
             }),
             sticky: Mutex::new(HashMap::new()),
+            stats,
             http_client,
         }
     }

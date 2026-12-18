@@ -41,6 +41,8 @@ Every local client (`pi`, BB Studio `Pi` threads, Claude Code, scripts) points a
 ```bash
 llmgw status              # Live table: status (UP/AWAY/DOWN/DRAINED), priority, in-flight, RTT, reqs
 llmgw status --json       # Machine-readable status JSON
+llmgw stats               # Aggregate stats (24h default): local vs cloud %, tokens, p50/p95 latency, by backend/model/protocol
+llmgw stats -w 7d --json  # Custom window (1h, 24h, 7d, 30d, all) or JSON output (persisted in ~/.local/state/llmgw/events.jsonl)
 llmgw models              # List currently routable model IDs
 llmgw drain red5          # Shift traffic off red5 before taste-bench / training (zero errors)
 llmgw undrain red5        # Re-enable red5 when GPU is free

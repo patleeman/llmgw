@@ -20,6 +20,8 @@ pub struct Config {
     /// Idle timeout between consecutive SSE / body chunks (default: 120s).
     #[serde(default = "default_stream_idle_timeout_secs")]
     pub stream_idle_timeout_secs: u64,
+    /// Optional path to JSONL stats log (defaults to `~/.local/state/llmgw/events.jsonl`).
+    pub stats_path: Option<PathBuf>,
     #[serde(default)]
     pub backends: BTreeMap<String, BackendConfig>,
     #[serde(default)]

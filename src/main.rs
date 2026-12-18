@@ -2,6 +2,7 @@ mod config;
 mod health;
 mod proxy;
 mod state;
+mod stats;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -39,6 +40,14 @@ enum Commands {
     Serve,
     /// Show live backend health, RTT, in-flight requests, and models
     Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show aggregate gateway stats (requests, local vs cloud %, tokens, p50/p95 latency)
+    Stats {
+        /// Time window: e.g. 1h, 24h, 7d, 30d, or all
+        #[arg(short, long, default_value = "24h")]
+        window: String,
         #[arg(long)]
         json: bool,
     },
@@ -145,7 +154,7 @@ async fn main() -> Result<()> {
             let cfg = load_config(&cfg_path)?;
             let listen_addr = cfg.listen.clone();
 
-            let state = Arc::new(AppState::new(cfg_path.clone(), cfg));
+            let state = Arc::new(AppState::new_persistent(cfg_path.clone(), cfg));
             // Run an initial probe before serving so `/v1/models` and routing are immediately accurate.
             health::probe_all_once(state.clone()).await;
             health::spawn_health_loop(state.clone());
@@ -212,6 +221,58 @@ async fn main() -> Result<()> {
                     }
                 );
             }
+        }
+        Commands::Stats { window, json } => {
+            let client = admin_client();
+            let raw = client
+                .get(format!(
+                    "{}/admin/stats?window={window}",
+                    cli.url.trim_end_matches('/')
+                ))
+                .send()
+                .await
+                .context("failed to reach llmgw daemon (is `llmgw serve` running?)")?;
+            let resp = check_json_response(raw).await?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                return Ok(());
+            }
+
+            let total = resp["total_requests"].as_u64().unwrap_or(0);
+            let ok = resp["successes"].as_u64().unwrap_or(0);
+            let err = resp["errors"].as_u64().unwrap_or(0);
+            let failovers = resp["failovers"].as_u64().unwrap_or(0);
+            let local = resp["local_requests"].as_u64().unwrap_or(0);
+            let cloud = resp["cloud_requests"].as_u64().unwrap_or(0);
+            let local_pct = resp["local_pct"].as_f64().unwrap_or(0.0);
+            let in_tok = resp["prompt_tokens"].as_u64().unwrap_or(0);
+            let out_tok = resp["completion_tokens"].as_u64().unwrap_or(0);
+            let p50_ttfb = resp["p50_ttfb_ms"].as_u64().unwrap_or(0);
+            let p95_ttfb = resp["p95_ttfb_ms"].as_u64().unwrap_or(0);
+            let p50_dur = resp["p50_duration_ms"].as_u64().unwrap_or(0);
+            let p95_dur = resp["p95_duration_ms"].as_u64().unwrap_or(0);
+
+            println!("llmgw stats (window: {window})");
+            println!(
+                "  Requests : {total} total ({ok} ok, {err} err, {failovers} failovers)"
+            );
+            println!(
+                "  Offload  : {local} local ({local_pct:.1}%) / {cloud} cloud"
+            );
+            println!(
+                "  Tokens   : {} in / {} out ({} total)",
+                fmt_num(in_tok),
+                fmt_num(out_tok),
+                fmt_num(in_tok + out_tok)
+            );
+            println!(
+                "  Latency  : TTFB p50={p50_ttfb}ms p95={p95_ttfb}ms | Total p50={p50_dur}ms p95={p95_dur}ms"
+            );
+
+            print_group_table("By Backend", &resp["by_backend"], false);
+            print_group_table("By Model", &resp["by_model"], true);
+            print_group_table("By Protocol", &resp["by_protocol"], false);
         }
         Commands::Models => {
             let client = admin_client();
@@ -327,4 +388,69 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn fmt_num(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn print_group_table(title: &str, arr: &Value, show_local_pct: bool) {
+    let Some(rows) = arr.as_array() else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    println!("\n{title}:");
+    if show_local_pct {
+        println!(
+            "  {:<24} {:>6} {:>7} {:>8} {:>15} {:>9} {:>9}",
+            "NAME", "REQS", "OK%", "LOCAL%", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
+        );
+    } else {
+        println!(
+            "  {:<24} {:>6} {:>7} {:>8} {:>15} {:>9} {:>9}",
+            "NAME", "REQS", "OK%", "FAILOVR", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
+        );
+    }
+    for r in rows {
+        let name = r["name"].as_str().unwrap_or("-");
+        let reqs = r["requests"].as_u64().unwrap_or(0);
+        let ok = r["successes"].as_u64().unwrap_or(0);
+        let ok_pct = if reqs > 0 {
+            ok as f64 * 100.0 / reqs as f64
+        } else {
+            0.0
+        };
+        let col3 = if show_local_pct {
+            let loc = r["local_requests"].as_u64().unwrap_or(0);
+            format!(
+                "{:.0}%",
+                if reqs > 0 {
+                    loc as f64 * 100.0 / reqs as f64
+                } else {
+                    0.0
+                }
+            )
+        } else {
+            r["failovers"].as_u64().unwrap_or(0).to_string()
+        };
+        let toks = format!(
+            "{}/{}",
+            fmt_num(r["prompt_tokens"].as_u64().unwrap_or(0)),
+            fmt_num(r["completion_tokens"].as_u64().unwrap_or(0))
+        );
+        let p50 = format!("{}ms", r["p50_ttfb_ms"].as_u64().unwrap_or(0));
+        let avg = format!("{}ms", r["avg_duration_ms"].as_u64().unwrap_or(0));
+        println!(
+            "  {:<24} {:>6} {:>6.1}% {:>8} {:>15} {:>9} {:>9}",
+            name, reqs, ok_pct, col3, toks, p50, avg
+        );
+    }
 }

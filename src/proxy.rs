@@ -1,7 +1,8 @@
 use crate::config::load_config;
 use crate::state::{compute_sticky_key, AppState, BackendRuntime};
+use crate::stats::{extract_usage_from_tail, now_unix_secs, RequestEvent, StatsStore};
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -31,6 +32,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/admin/status", get(admin_status))
+        .route("/admin/stats", get(admin_stats))
         .route("/admin/drain/{node}", post(admin_drain))
         .route("/admin/undrain/{node}", post(admin_undrain))
         .route("/admin/reload", post(admin_reload))
@@ -116,6 +118,23 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         "sticky_entries": sticky_entries,
     }))
     .into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct StatsQuery {
+    window: Option<String>,
+}
+
+async fn admin_stats(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<StatsQuery>,
+) -> Response {
+    if let Some(resp) = reject_browser_csrf(&headers, false) {
+        return resp;
+    }
+    let window = query.window.unwrap_or_else(|| "24h".to_string());
+    Json(state.stats.aggregate(&window)).into_response()
 }
 
 async fn admin_drain(
@@ -371,19 +390,33 @@ async fn proxy_audio_transcriptions(
                         }
                         continue;
                     }
+                    let ttfb_ms = started.elapsed().as_millis() as u64;
                     info!(
                         model = %requested_model,
                         upstream_model = %cand.upstream_model,
                         backend = %cand.backend,
                         status = code,
-                        ttfb_ms = started.elapsed().as_millis() as u64,
+                        ttfb_ms,
                         "routed audio transcription"
+                    );
+                    let telemetry = StreamTelemetry::new(
+                        state.stats.clone(),
+                        "audio".to_string(),
+                        requested_model.clone(),
+                        cand.upstream_model.clone(),
+                        cand.backend.clone(),
+                        rt.config.health_check,
+                        code,
+                        ttfb_ms,
+                        started,
+                        attempted.len() > 1,
                     );
                     return build_streaming_response(
                         resp,
                         cand.backend.clone(),
                         cand.upstream_model.clone(),
                         guard,
+                        telemetry,
                         stream_idle_timeout,
                     );
                 }
@@ -720,13 +753,27 @@ async fn proxy_post(
                         }
                     }
 
+                    let ttfb_ms = started.elapsed().as_millis() as u64;
                     info!(
                         model = %requested_model,
                         upstream_model = %cand.upstream_model,
                         backend = %cand.backend,
                         status = code,
-                        ttfb_ms = started.elapsed().as_millis() as u64,
+                        ttfb_ms,
                         "routed request"
+                    );
+
+                    let telemetry = StreamTelemetry::new(
+                        state.stats.clone(),
+                        protocol.to_string(),
+                        requested_model.clone(),
+                        cand.upstream_model.clone(),
+                        cand.backend.clone(),
+                        rt.config.health_check,
+                        code,
+                        ttfb_ms,
+                        started,
+                        attempted.len() > 1,
                     );
 
                     return build_streaming_response(
@@ -734,6 +781,7 @@ async fn proxy_post(
                         cand.backend.clone(),
                         cand.upstream_model.clone(),
                         guard,
+                        telemetry,
                         stream_idle_timeout,
                     );
                 }
@@ -840,11 +888,96 @@ fn collect_hop_by_hop(headers: &reqwest::header::HeaderMap) -> HashSet<String> {
     drop_set
 }
 
+const USAGE_TAIL_LIMIT: usize = 8192;
+
+struct StreamTelemetry {
+    stats: Arc<StatsStore>,
+    protocol: String,
+    requested_model: String,
+    upstream_model: String,
+    backend: String,
+    is_local: bool,
+    status: u16,
+    ttfb_ms: u64,
+    started: Instant,
+    failover: bool,
+    bytes_out: u64,
+    tail: Vec<u8>,
+}
+
+impl StreamTelemetry {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        stats: Arc<StatsStore>,
+        protocol: String,
+        requested_model: String,
+        upstream_model: String,
+        backend: String,
+        is_local: bool,
+        status: u16,
+        ttfb_ms: u64,
+        started: Instant,
+        failover: bool,
+    ) -> Self {
+        Self {
+            stats,
+            protocol,
+            requested_model,
+            upstream_model,
+            backend,
+            is_local,
+            status,
+            ttfb_ms,
+            started,
+            failover,
+            bytes_out: 0,
+            tail: Vec::new(),
+        }
+    }
+
+    fn observe_chunk(&mut self, chunk: &[u8]) {
+        self.bytes_out += chunk.len() as u64;
+        if chunk.len() >= USAGE_TAIL_LIMIT {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - USAGE_TAIL_LIMIT..]);
+        } else {
+            let overflow = (self.tail.len() + chunk.len()).saturating_sub(USAGE_TAIL_LIMIT);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+            }
+            self.tail.extend_from_slice(chunk);
+        }
+    }
+}
+
+impl Drop for StreamTelemetry {
+    fn drop(&mut self) {
+        let (prompt_tokens, completion_tokens) = extract_usage_from_tail(&self.tail);
+        self.stats.record(RequestEvent {
+            ts: now_unix_secs(),
+            protocol: std::mem::take(&mut self.protocol),
+            requested_model: std::mem::take(&mut self.requested_model),
+            upstream_model: std::mem::take(&mut self.upstream_model),
+            backend: std::mem::take(&mut self.backend),
+            is_local: self.is_local,
+            status: self.status,
+            ttfb_ms: self.ttfb_ms,
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            bytes_out: self.bytes_out,
+            failover: self.failover,
+            prompt_tokens,
+            completion_tokens,
+        });
+    }
+}
+
 fn build_streaming_response(
     resp: reqwest::Response,
     backend_name: String,
     upstream_model: String,
     guard: InFlightGuard,
+    telemetry: StreamTelemetry,
     idle_timeout: Duration,
 ) -> Response {
     let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -871,18 +1004,21 @@ fn build_streaming_response(
         builder = builder.header("x-llmgw-upstream-model", hv);
     }
 
-    // Keep `guard` (in_flight + semaphore permit) alive for the full streamed body,
+    // Keep `guard` (in_flight + semaphore permit) and `telemetry` alive for the full streamed body,
     // and enforce a per-chunk idle timeout so wedged/sleeping upstreams never leak slots.
     let byte_stream = resp.bytes_stream().map_err(std::io::Error::other);
     let guarded_stream = futures_util::stream::unfold(
-        (Box::pin(byte_stream), guard, backend_name, idle_timeout),
-        |(mut s, g, bname, idle)| async move {
+        (Box::pin(byte_stream), guard, telemetry, backend_name, idle_timeout),
+        |(mut s, g, mut tel, bname, idle)| async move {
             use futures_util::StreamExt;
             match tokio::time::timeout(idle, s.next()).await {
-                Ok(Some(Ok(chunk))) => Some((Ok(chunk), (s, g, bname, idle))),
+                Ok(Some(Ok(chunk))) => {
+                    tel.observe_chunk(&chunk);
+                    Some((Ok(chunk), (s, g, tel, bname, idle)))
+                }
                 Ok(Some(Err(err))) => {
                     warn!(backend = %bname, %err, "upstream stream error mid-response");
-                    Some((Err(err), (s, g, bname, idle)))
+                    Some((Err(err), (s, g, tel, bname, idle)))
                 }
                 Ok(None) => None,
                 Err(_) => {
@@ -896,7 +1032,7 @@ fn build_streaming_response(
                             std::io::ErrorKind::TimedOut,
                             "upstream stream idle timeout",
                         )),
-                        (s, g, bname, idle),
+                        (s, g, tel, bname, idle),
                     ))
                 }
             }
