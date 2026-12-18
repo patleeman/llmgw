@@ -953,7 +953,7 @@ impl StreamTelemetry {
 
 impl Drop for StreamTelemetry {
     fn drop(&mut self) {
-        let (prompt_tokens, completion_tokens) = extract_usage_from_tail(&self.tail);
+        let (prompt_tokens, cached_tokens, completion_tokens) = extract_usage_from_tail(&self.tail);
         self.stats.record(RequestEvent {
             ts: now_unix_secs(),
             protocol: std::mem::take(&mut self.protocol),
@@ -967,6 +967,7 @@ impl Drop for StreamTelemetry {
             bytes_out: self.bytes_out,
             failover: self.failover,
             prompt_tokens,
+            cached_tokens,
             completion_tokens,
         });
     }

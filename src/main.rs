@@ -247,6 +247,8 @@ async fn main() -> Result<()> {
             let cloud = resp["cloud_requests"].as_u64().unwrap_or(0);
             let local_pct = resp["local_pct"].as_f64().unwrap_or(0.0);
             let in_tok = resp["prompt_tokens"].as_u64().unwrap_or(0);
+            let cached_tok = resp["cached_tokens"].as_u64().unwrap_or(0);
+            let cache_pct = resp["cache_hit_pct"].as_f64().unwrap_or(0.0);
             let out_tok = resp["completion_tokens"].as_u64().unwrap_or(0);
             let p50_ttfb = resp["p50_ttfb_ms"].as_u64().unwrap_or(0);
             let p95_ttfb = resp["p95_ttfb_ms"].as_u64().unwrap_or(0);
@@ -261,8 +263,9 @@ async fn main() -> Result<()> {
                 "  Offload  : {local} local ({local_pct:.1}%) / {cloud} cloud"
             );
             println!(
-                "  Tokens   : {} in / {} out ({} total)",
+                "  Tokens   : {} in ({} cached, {cache_pct:.1}% hit) / {} out ({} total)",
                 fmt_num(in_tok),
+                fmt_num(cached_tok),
                 fmt_num(out_tok),
                 fmt_num(in_tok + out_tok)
             );
@@ -410,13 +413,13 @@ fn print_group_table(title: &str, arr: &Value, show_local_pct: bool) {
     println!("\n{title}:");
     if show_local_pct {
         println!(
-            "  {:<24} {:>6} {:>7} {:>8} {:>15} {:>9} {:>9}",
-            "NAME", "REQS", "OK%", "LOCAL%", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
+            "  {:<24} {:>6} {:>7} {:>7} {:>8} {:>15} {:>9} {:>9}",
+            "NAME", "REQS", "OK%", "LOCAL%", "CACHE%", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
         );
     } else {
         println!(
-            "  {:<24} {:>6} {:>7} {:>8} {:>15} {:>9} {:>9}",
-            "NAME", "REQS", "OK%", "FAILOVR", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
+            "  {:<24} {:>6} {:>7} {:>7} {:>8} {:>15} {:>9} {:>9}",
+            "NAME", "REQS", "OK%", "FAILOVR", "CACHE%", "TOKENS (IN/OUT)", "p50 TTFB", "AVG DUR"
         );
     }
     for r in rows {
@@ -441,6 +444,7 @@ fn print_group_table(title: &str, arr: &Value, show_local_pct: bool) {
         } else {
             r["failovers"].as_u64().unwrap_or(0).to_string()
         };
+        let cache_pct = format!("{:.1}%", r["cache_hit_pct"].as_f64().unwrap_or(0.0));
         let toks = format!(
             "{}/{}",
             fmt_num(r["prompt_tokens"].as_u64().unwrap_or(0)),
@@ -449,8 +453,8 @@ fn print_group_table(title: &str, arr: &Value, show_local_pct: bool) {
         let p50 = format!("{}ms", r["p50_ttfb_ms"].as_u64().unwrap_or(0));
         let avg = format!("{}ms", r["avg_duration_ms"].as_u64().unwrap_or(0));
         println!(
-            "  {:<24} {:>6} {:>6.1}% {:>8} {:>15} {:>9} {:>9}",
-            name, reqs, ok_pct, col3, toks, p50, avg
+            "  {:<24} {:>6} {:>6.1}% {:>7} {:>8} {:>15} {:>9} {:>9}",
+            name, reqs, ok_pct, col3, cache_pct, toks, p50, avg
         );
     }
 }

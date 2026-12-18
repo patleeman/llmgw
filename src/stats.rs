@@ -27,6 +27,8 @@ pub struct RequestEvent {
     #[serde(default)]
     pub prompt_tokens: u64,
     #[serde(default)]
+    pub cached_tokens: u64,
+    #[serde(default)]
     pub completion_tokens: u64,
 }
 
@@ -39,6 +41,8 @@ pub struct GroupStats {
     pub failovers: u64,
     pub local_requests: u64,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_hit_pct: f64,
     pub completion_tokens: u64,
     pub bytes_out: u64,
     pub p50_ttfb_ms: u64,
@@ -58,6 +62,8 @@ pub struct AggregateStats {
     pub cloud_requests: u64,
     pub local_pct: f64,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub cache_hit_pct: f64,
     pub completion_tokens: u64,
     pub bytes_out: u64,
     pub p50_ttfb_ms: u64,
@@ -172,6 +178,7 @@ impl StatsStore {
         let mut failovers = 0u64;
         let mut local_requests = 0u64;
         let mut prompt_tokens = 0u64;
+        let mut cached_tokens = 0u64;
         let mut completion_tokens = 0u64;
         let mut bytes_out = 0u64;
         let mut ttfbs = Vec::with_capacity(filtered.len());
@@ -192,6 +199,7 @@ impl StatsStore {
                 local_requests += 1;
             }
             prompt_tokens += ev.prompt_tokens;
+            cached_tokens += ev.cached_tokens;
             completion_tokens += ev.completion_tokens;
             bytes_out += ev.bytes_out;
             ttfbs.push(ev.ttfb_ms);
@@ -215,6 +223,11 @@ impl StatsStore {
         let cloud_requests = total.saturating_sub(local_requests);
         let local_pct = if total > 0 {
             (local_requests as f64 * 1000.0 / total as f64).round() / 10.0
+        } else {
+            0.0
+        };
+        let cache_hit_pct = if prompt_tokens > 0 {
+            (cached_tokens as f64 * 1000.0 / prompt_tokens as f64).round() / 10.0
         } else {
             0.0
         };
@@ -248,6 +261,8 @@ impl StatsStore {
             cloud_requests,
             local_pct,
             prompt_tokens,
+            cached_tokens,
+            cache_hit_pct,
             completion_tokens,
             bytes_out,
             p50_ttfb_ms: percentile(&mut ttfbs, 50),
@@ -267,6 +282,7 @@ fn summarize_group(name: String, events: &[&RequestEvent]) -> GroupStats {
     let mut failovers = 0u64;
     let mut local_requests = 0u64;
     let mut prompt_tokens = 0u64;
+    let mut cached_tokens = 0u64;
     let mut completion_tokens = 0u64;
     let mut bytes_out = 0u64;
     let mut dur_sum = 0u64;
@@ -283,11 +299,18 @@ fn summarize_group(name: String, events: &[&RequestEvent]) -> GroupStats {
             local_requests += 1;
         }
         prompt_tokens += ev.prompt_tokens;
+        cached_tokens += ev.cached_tokens;
         completion_tokens += ev.completion_tokens;
         bytes_out += ev.bytes_out;
         dur_sum += ev.duration_ms;
         ttfbs.push(ev.ttfb_ms);
     }
+
+    let cache_hit_pct = if prompt_tokens > 0 {
+        (cached_tokens as f64 * 1000.0 / prompt_tokens as f64).round() / 10.0
+    } else {
+        0.0
+    };
 
     GroupStats {
         name,
@@ -297,6 +320,8 @@ fn summarize_group(name: String, events: &[&RequestEvent]) -> GroupStats {
         failovers,
         local_requests,
         prompt_tokens,
+        cached_tokens,
+        cache_hit_pct,
         completion_tokens,
         bytes_out,
         p50_ttfb_ms: percentile(&mut ttfbs, 50),
@@ -342,9 +367,10 @@ fn load_recent_events(path: &Path) -> VecDeque<RequestEvent> {
     out
 }
 
-/// Best-effort extraction of `(prompt_tokens, completion_tokens)` from a non-streaming
-/// JSON response or the tail of an SSE stream (OpenAI, Anthropic, or SystemOne formats).
-pub fn extract_usage_from_tail(tail: &[u8]) -> (u64, u64) {
+/// Best-effort extraction of `(prompt_tokens, cached_tokens, completion_tokens)` from a
+/// non-streaming JSON response or the tail of an SSE stream (OpenAI, llama.cpp, oMLX,
+/// Anthropic, or OpenCode SystemOne formats).
+pub fn extract_usage_from_tail(tail: &[u8]) -> (u64, u64, u64) {
     let Ok(text) = std::str::from_utf8(tail) else {
         // Tail slice may start mid-UTF-8 char; decode lossily
         let lossy = String::from_utf8_lossy(tail);
@@ -353,11 +379,11 @@ pub fn extract_usage_from_tail(tail: &[u8]) -> (u64, u64) {
     extract_usage_from_str(text)
 }
 
-fn extract_usage_from_str(text: &str) -> (u64, u64) {
+fn extract_usage_from_str(text: &str) -> (u64, u64, u64) {
     // Try whole text as JSON first (non-streaming responses)
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-        if let Some(pair) = usage_pair_from_json(&v) {
-            return pair;
+        if let Some(triple) = usage_triple_from_json(&v) {
+            return triple;
         }
     }
     // Otherwise scan SSE `data: {...}` lines in reverse to find the final usage chunk
@@ -368,15 +394,15 @@ fn extract_usage_from_str(text: &str) -> (u64, u64) {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
-            if let Some(pair) = usage_pair_from_json(&v) {
-                return pair;
+            if let Some(triple) = usage_triple_from_json(&v) {
+                return triple;
             }
         }
     }
-    (0, 0)
+    (0, 0, 0)
 }
 
-fn usage_pair_from_json(v: &serde_json::Value) -> Option<(u64, u64)> {
+fn usage_triple_from_json(v: &serde_json::Value) -> Option<(u64, u64, u64)> {
     let u = v.get("usage").or_else(|| v.get("message").and_then(|m| m.get("usage")))?;
     let prompt = u
         .get("prompt_tokens")
@@ -388,8 +414,26 @@ fn usage_pair_from_json(v: &serde_json::Value) -> Option<(u64, u64)> {
         .or_else(|| u.get("output_tokens"))
         .and_then(|x| x.as_u64())
         .unwrap_or(0);
-    if prompt > 0 || completion > 0 {
-        Some((prompt, completion))
+    let cached = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(|x| x.as_u64())
+        .or_else(|| u.get("cache_read_input_tokens").and_then(|x| x.as_u64()))
+        .or_else(|| {
+            u.get("opencode")
+                .and_then(|o| o.get("tokens"))
+                .and_then(|t| t.get("cache_read"))
+                .and_then(|x| x.as_u64())
+        })
+        .or_else(|| {
+            v.get("timings")
+                .and_then(|t| t.get("cache_n"))
+                .and_then(|x| x.as_u64())
+        })
+        .unwrap_or(0);
+
+    if prompt > 0 || completion > 0 || cached > 0 {
+        Some((prompt, cached, completion))
     } else {
         None
     }
@@ -416,6 +460,7 @@ mod tests {
             bytes_out: 1024,
             failover: false,
             prompt_tokens: 500,
+            cached_tokens: 350,
             completion_tokens: 120,
         });
         store.record(RequestEvent {
@@ -431,6 +476,7 @@ mod tests {
             bytes_out: 256,
             failover: false,
             prompt_tokens: 200,
+            cached_tokens: 0,
             completion_tokens: 20,
         });
         // Old event outside 1h window
@@ -447,6 +493,7 @@ mod tests {
             bytes_out: 0,
             failover: true,
             prompt_tokens: 0,
+            cached_tokens: 0,
             completion_tokens: 0,
         });
 
@@ -456,6 +503,8 @@ mod tests {
         assert_eq!(s1h.cloud_requests, 1);
         assert_eq!(s1h.local_pct, 50.0);
         assert_eq!(s1h.prompt_tokens, 700);
+        assert_eq!(s1h.cached_tokens, 350);
+        assert_eq!(s1h.cache_hit_pct, 50.0);
         assert_eq!(s1h.completion_tokens, 140);
 
         let sall = store.aggregate("all");
@@ -466,10 +515,10 @@ mod tests {
 
     #[test]
     fn extracts_usage_from_sse_tail_and_json() {
-        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":412,\"completion_tokens\":88}}\n\ndata: [DONE]\n\n";
-        assert_eq!(extract_usage_from_tail(sse), (412, 88));
+        let sse = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":412,\"completion_tokens\":88,\"prompt_tokens_details\":{\"cached_tokens\":300}}}\n\ndata: [DONE]\n\n";
+        assert_eq!(extract_usage_from_tail(sse), (412, 300, 88));
 
-        let anthropic = br#"{"type":"message","usage":{"input_tokens":100,"output_tokens":25}}"#;
-        assert_eq!(extract_usage_from_tail(anthropic), (100, 25));
+        let anthropic = br#"{"type":"message","usage":{"input_tokens":100,"cache_read_input_tokens":75,"output_tokens":25}}"#;
+        assert_eq!(extract_usage_from_tail(anthropic), (100, 75, 25));
     }
 }
