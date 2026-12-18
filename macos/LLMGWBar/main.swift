@@ -346,30 +346,111 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildMenu(snapshot: snap)
     }
 
-    private func addInfoItem(_ menu: NSMenu, _ title: String, bold: Bool = false) {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.isEnabled = false
-        let font = bold
-            ? NSFont.monospacedSystemFont(ofSize: 12, weight: .semibold)
-            : NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
-        item.attributedTitle = NSAttributedString(string: title, attributes: [.font: font])
-        menu.addItem(item)
+    private func makeLabel(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular, color: NSColor = .labelColor, mono: Bool = false, align: NSTextAlignment = .left) -> NSTextField {
+        let tf = NSTextField(labelWithString: text)
+        tf.font = mono
+            ? NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight)
+            : NSFont.systemFont(ofSize: size, weight: weight)
+        tf.textColor = color
+        tf.alignment = align
+        tf.lineBreakMode = .byTruncatingTail
+        tf.translatesAutoresizingMaskIntoConstraints = false
+        return tf
     }
 
-    private func rebuildMenu(snapshot: AggregatedSnapshot?) {
-        let menu = NSMenu()
-        guard let s = snapshot else {
-            addInfoItem(menu, "llmgw · Loading…", bold: true)
-            menu.addItem(.separator())
-            menu.addItem(NSMenuItem(title: "Quit", action: #selector(quit), keyEquivalent: "q"))
-            statusItem.menu = menu
-            return
+    private func makeRow(left: NSView, right: NSView? = nil, indent: CGFloat = 0) -> NSView {
+        let row = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(left)
+        var constraints: [NSLayoutConstraint] = [
+            left.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: indent),
+            left.topAnchor.constraint(equalTo: row.topAnchor),
+            left.bottomAnchor.constraint(equalTo: row.bottomAnchor),
+        ]
+        if let right = right {
+            row.addSubview(right)
+            right.setContentHuggingPriority(.required, for: .horizontal)
+            right.setContentCompressionResistancePriority(.required, for: .horizontal)
+            constraints.append(contentsOf: [
+                right.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                right.centerYAnchor.constraint(equalTo: left.centerYAnchor),
+                left.trailingAnchor.constraint(lessThanOrEqualTo: right.leadingAnchor, constant: -10),
+            ])
+        } else {
+            constraints.append(left.trailingAnchor.constraint(equalTo: row.trailingAnchor))
+        }
+        NSLayoutConstraint.activate(constraints)
+        return row
+    }
+
+    private func makeBar(fraction: Double, fillColor: NSColor) -> NSView {
+        let track = NSView()
+        track.translatesAutoresizingMaskIntoConstraints = false
+        track.wantsLayer = true
+        track.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.14).cgColor
+        track.layer?.cornerRadius = 2.5
+
+        let clamped = max(0.0, min(1.0, fraction))
+        let fill = NSView()
+        fill.translatesAutoresizingMaskIntoConstraints = false
+        fill.wantsLayer = true
+        fill.layer?.backgroundColor = fillColor.cgColor
+        fill.layer?.cornerRadius = 2.5
+        track.addSubview(fill)
+
+        NSLayoutConstraint.activate([
+            track.heightAnchor.constraint(equalToConstant: 5),
+            fill.leadingAnchor.constraint(equalTo: track.leadingAnchor),
+            fill.topAnchor.constraint(equalTo: track.topAnchor),
+            fill.bottomAnchor.constraint(equalTo: track.bottomAnchor),
+            fill.widthAnchor.constraint(equalTo: track.widthAnchor, multiplier: max(clamped, clamped > 0 ? 0.02 : 0.0)),
+        ])
+        return track
+    }
+
+    private func makeDivider() -> NSView {
+        let sep = NSView()
+        sep.translatesAutoresizingMaskIntoConstraints = false
+        sep.wantsLayer = true
+        sep.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        NSLayoutConstraint.activate([sep.heightAnchor.constraint(equalToConstant: 1)])
+        return sep
+    }
+
+    private func makeCardView(snapshot s: AggregatedSnapshot) -> NSView {
+        let width: CGFloat = 316
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+
+        func addFull(_ v: NSView, afterSpacing: CGFloat? = nil) {
+            stack.addArrangedSubview(v)
+            v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            if let sp = afterSpacing {
+                stack.setCustomSpacing(sp, after: v)
+            }
         }
 
-        let hostNote = s.red5Reachable ? "MegaMac + red5" : "MegaMac only (red5 offline)"
-        addInfoItem(menu, "Global Token Mix (\(s.window)) · \(hostNote)", bold: true)
-        addInfoItem(menu, String(format: "  Local (llmgw)   %7s  (%@)", (fmtTokens(s.localTokens) as NSString).utf8String!, fmtPct(s.globalLocalPct)))
-        addInfoItem(menu, String(format: "  Cloud (total)   %7s  (%@)", (fmtTokens(s.totalCloudTokens) as NSString).utf8String!, fmtPct(100.0 - s.globalLocalPct)))
+        // Section 1: Global Token Mix
+        let hostNote = s.red5Reachable ? "MegaMac + red5" : "MegaMac only"
+        addFull(makeRow(
+            left: makeLabel("Global Mix (\(s.window))", size: 12.5, weight: .semibold, color: .labelColor),
+            right: makeLabel(hostNote, size: 11, weight: .regular, color: s.red5Reachable ? .secondaryLabelColor : .systemOrange)
+        ), afterSpacing: 5)
+
+        addFull(makeBar(fraction: s.globalLocalPct / 100.0, fillColor: .systemGreen), afterSpacing: 6)
+
+        addFull(makeRow(
+            left: makeLabel("Local (llmgw)", size: 12, weight: .medium, color: .labelColor),
+            right: makeLabel("\(fmtTokens(s.localTokens))  (\(fmtPct(s.globalLocalPct)))", size: 12, weight: .semibold, color: .systemGreen, mono: true, align: .right)
+        ), afterSpacing: 3)
+
+        addFull(makeRow(
+            left: makeLabel("Cloud (total)", size: 12, weight: .medium, color: .labelColor),
+            right: makeLabel("\(fmtTokens(s.totalCloudTokens))  (\(fmtPct(100.0 - s.globalLocalPct)))", size: 12, weight: .medium, color: .secondaryLabelColor, mono: true, align: .right)
+        ), afterSpacing: 3)
 
         let cloudRows: [(String, Int)] = [
             ("Antigravity", s.agentTokens["antigravity"] ?? 0),
@@ -379,34 +460,97 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ("Pi (cloud)", s.agentTokens["pi_cloud"] ?? 0),
         ].filter { $0.1 > 0 }
 
-        for (label, tok) in cloudRows {
-            addInfoItem(menu, String(format: "    %-13s %7s", (label as NSString).utf8String!, (fmtTokens(tok) as NSString).utf8String!))
+        for (idx, item) in cloudRows.enumerated() {
+            addFull(makeRow(
+                left: makeLabel(item.0, size: 11.5, weight: .regular, color: .secondaryLabelColor),
+                right: makeLabel(fmtTokens(item.1), size: 11.5, weight: .regular, color: .secondaryLabelColor, mono: true, align: .right),
+                indent: 12
+            ), afterSpacing: idx == cloudRows.count - 1 ? 8 : 2)
         }
 
-        menu.addItem(.separator())
-        addInfoItem(menu, "llmgw Gateway (\(s.window))", bold: true)
-        addInfoItem(menu, "  Reqs:  \(s.gwTotalReqs) (\(fmtPct(s.gwLocalReqPct)) local) · \(s.gwErrors) err · \(s.gwFailovers) fo")
-        addInfoItem(menu, "  Cache: \(fmtPct(s.gwCacheHitPct)) hit (\(fmtTokens(s.gwCachedTokens)) / \(fmtTokens(s.gwPromptTokens)))")
+        // Section 2: llmgw Gateway
+        addFull(makeDivider(), afterSpacing: 8)
+        addFull(makeRow(
+            left: makeLabel("llmgw Gateway (\(s.window))", size: 12.5, weight: .semibold, color: .labelColor),
+            right: makeLabel("\(s.gwTotalReqs) reqs · \(fmtPct(s.gwLocalReqPct)) loc", size: 11.5, weight: .medium, color: .labelColor, mono: true, align: .right)
+        ), afterSpacing: 4)
 
+        let errColor: NSColor = (s.gwErrors > 0) ? .systemRed : .secondaryLabelColor
+        addFull(makeRow(
+            left: makeLabel("Cache \(fmtPct(s.gwCacheHitPct)) (\(fmtTokens(s.gwCachedTokens))/\(fmtTokens(s.gwPromptTokens)))", size: 11.5, weight: .regular, color: .secondaryLabelColor, mono: true),
+            right: makeLabel("\(s.gwErrors) err · \(s.gwFailovers) fo", size: 11.5, weight: .regular, color: errColor, mono: true, align: .right)
+        ), afterSpacing: 8)
+
+        // Section 3: Local Backends
         if !s.backends.isEmpty {
-            menu.addItem(.separator())
-            addInfoItem(menu, "Local Backends", bold: true)
-            for b in s.backends {
-                let dot = b.up ? "●" : "○"
-                let st = b.up ? "UP" : "DOWN"
-                let rtt = b.rttMs.map { "\($0)ms" } ?? "-"
-                addInfoItem(menu, String(format: "  %@ %-13s %-4s %5s  (%d reqs)", dot, (b.name as NSString).utf8String!, (st as NSString).utf8String!, (rtt as NSString).utf8String!, b.reqs))
+            addFull(makeDivider(), afterSpacing: 8)
+            addFull(makeLabel("Local Backends", size: 12.5, weight: .semibold, color: .labelColor), afterSpacing: 4)
+            for (idx, b) in s.backends.enumerated() {
+                let leftRow = NSStackView()
+                leftRow.orientation = .horizontal
+                leftRow.spacing = 6
+                leftRow.translatesAutoresizingMaskIntoConstraints = false
+                let dot = makeLabel(b.up ? "●" : "○", size: 11, weight: .bold, color: b.up ? .systemGreen : .systemOrange)
+                let name = makeLabel(b.name, size: 12, weight: .medium, color: b.up ? .labelColor : .secondaryLabelColor)
+                leftRow.addArrangedSubview(dot)
+                leftRow.addArrangedSubview(name)
+
+                let rtt = b.rttMs.map { "\($0)ms" } ?? "–"
+                let rightText = b.up ? "UP · \(rtt) · \(b.reqs) reqs" : "DOWN"
+                let rightLbl = makeLabel(rightText, size: 11.5, weight: .regular, color: b.up ? .secondaryLabelColor : .systemOrange, mono: true, align: .right)
+                addFull(makeRow(left: leftRow, right: rightLbl), afterSpacing: idx == s.backends.count - 1 ? 8 : 3)
             }
         }
 
+        // Section 4: Top Models
         if !s.models.isEmpty {
-            menu.addItem(.separator())
-            addInfoItem(menu, "Top Models (\(s.window))", bold: true)
-            for m in s.models.prefix(5) {
+            addFull(makeDivider(), afterSpacing: 8)
+            addFull(makeLabel("Top Models (\(s.window))", size: 12.5, weight: .semibold, color: .labelColor), afterSpacing: 4)
+            let top = Array(s.models.prefix(5))
+            for (idx, m) in top.enumerated() {
                 let pct = m.reqs > 0 ? Int(round(Double(m.localReqs) / Double(m.reqs) * 100.0)) : 0
-                addInfoItem(menu, String(format: "  %-18s %4d reqs  %3d%% loc  %@", (m.name as NSString).utf8String!, m.reqs, pct, fmtTokens(m.totalTok)))
+                let tokPart = m.totalTok > 0 ? " · \(fmtTokens(m.totalTok))" : ""
+                let rightText = "\(m.reqs) reqs · \(pct)% loc\(tokPart)"
+                addFull(makeRow(
+                    left: makeLabel(m.name, size: 11.5, weight: .medium, color: .labelColor),
+                    right: makeLabel(rightText, size: 11.5, weight: .regular, color: .secondaryLabelColor, mono: true, align: .right)
+                ), afterSpacing: idx == top.count - 1 ? 4 : 3)
             }
         }
+
+        let container = NSView()
+        container.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+            stack.topAnchor.constraint(equalTo: container.topAnchor, constant: 10),
+            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
+            container.widthAnchor.constraint(equalToConstant: width),
+        ])
+        container.layoutSubtreeIfNeeded()
+        let fitting = container.fittingSize
+        container.frame = NSRect(x: 0, y: 0, width: width, height: fitting.height)
+        return container
+    }
+
+    private func rebuildMenu(snapshot: AggregatedSnapshot?) {
+        let menu = NSMenu()
+        guard let s = snapshot else {
+            let loading = NSMenuItem(title: "llmgw · Loading…", action: nil, keyEquivalent: "")
+            loading.isEnabled = false
+            menu.addItem(loading)
+            menu.addItem(.separator())
+            let q = NSMenuItem(title: "Quit LLMGWBar", action: #selector(quit), keyEquivalent: "q")
+            q.target = self
+            menu.addItem(q)
+            statusItem.menu = menu
+            return
+        }
+
+        let cardItem = NSMenuItem()
+        cardItem.view = makeCardView(snapshot: s)
+        menu.addItem(cardItem)
 
         menu.addItem(.separator())
 
@@ -432,7 +576,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let df = DateFormatter()
         df.dateFormat = "HH:mm:ss"
-        addInfoItem(menu, "Updated \(df.string(from: s.updatedAt))")
+        let updatedItem = NSMenuItem(title: "Updated \(df.string(from: s.updatedAt))", action: nil, keyEquivalent: "")
+        updatedItem.isEnabled = false
+        menu.addItem(updatedItem)
 
         menu.addItem(.separator())
         let quitItem = NSMenuItem(title: "Quit LLMGWBar", action: #selector(quit), keyEquivalent: "q")
