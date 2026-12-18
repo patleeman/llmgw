@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Fast local + global token-mix collector for llmgw and LLM coding agents.
+
+Caches per-file parsed token buckets by (path, mtime_ns, size) in ~/.cache/llmgw-mix.json
+so incremental refreshes take <100ms even with thousands of session logs.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import socket
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+LOCAL_PI_PROVIDERS = {"llmgw", "local", "megamac", "omlx", "ds4", "desktop-vllm", "inkling-desktop"}
+CACHE_PATH = Path.home() / ".cache" / "llmgw-mix.json"
+
+
+def parse_iso_ts(val: str | None) -> float | None:
+    if not val:
+        return None
+    try:
+        if val.endswith("Z"):
+            val = val[:-1] + "+00:00"
+        return dt.datetime.fromisoformat(val).timestamp()
+    except Exception:
+        return None
+
+
+def fetch_json(url: str, timeout: float = 2.0) -> Any:
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def load_cache() -> dict[str, Any]:
+    try:
+        return json.loads(CACHE_PATH.read_text("utf-8"))
+    except Exception:
+        return {}
+
+
+def save_cache(cache: dict[str, Any], cutoff_7d: float) -> None:
+    # Prune entries whose mtime is older than 8 days
+    keep_min = int((cutoff_7d - 86400) * 1e9)
+    pruned = {k: v for k, v in cache.items() if v.get("mtime_ns", 0) >= keep_min}
+    try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = CACHE_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(pruned), "utf-8")
+        os.replace(tmp, CACHE_PATH)
+    except Exception:
+        pass
+
+
+def get_cached_events(cache: dict[str, Any], path: str, st: os.stat_result, parser) -> list[list[int]]:
+    """Return list of [ts_sec, inp, cached, out, total] tuples, using cache when unchanged."""
+    entry = cache.get(path)
+    if entry and entry.get("mtime_ns") == st.st_mtime_ns and entry.get("size") == st.st_size:
+        return entry.get("events", [])
+    events = parser(path)
+    cache[path] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "events": events}
+    return events
+
+
+def parse_antigravity_file(path: str) -> list[list[int]]:
+    events: list[list[int]] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"input_tokens"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                ts = parse_iso_ts(obj.get("created_at"))
+                if ts is None:
+                    continue
+                inp = int(obj.get("input_tokens") or 0)
+                cac = int(obj.get("cache_read_tokens") or 0)
+                o = int(obj.get("output_tokens") or 0)
+                tot = inp + o
+                if tot > 0:
+                    events.append([int(ts), inp, min(cac, inp), o, tot])
+    except OSError:
+        pass
+    return events
+
+
+def parse_codex_file(path: str) -> list[list[int]]:
+    events: list[list[int]] = []
+    prev_tot = prev_inp = prev_cac = prev_out = 0
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"token_count"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                payload = obj.get("payload")
+                if not isinstance(payload, dict) or payload.get("type") != "token_count":
+                    continue
+                info = payload.get("info")
+                if not isinstance(info, dict):
+                    continue
+                tu = info.get("total_token_usage")
+                if not isinstance(tu, dict):
+                    continue
+                cur_tot = int(tu.get("total_tokens") or 0)
+                cur_inp = int(tu.get("input_tokens") or 0)
+                cur_cac = int(tu.get("cached_input_tokens") or 0)
+                cur_out = int(tu.get("output_tokens") or 0)
+                if cur_tot <= prev_tot:
+                    continue
+                d_tot = cur_tot - prev_tot
+                d_inp = max(0, cur_inp - prev_inp)
+                d_cac = max(0, cur_cac - prev_cac)
+                d_out = max(0, cur_out - prev_out)
+                prev_tot, prev_inp, prev_cac, prev_out = cur_tot, cur_inp, cur_cac, cur_out
+                ts = parse_iso_ts(obj.get("timestamp"))
+                if ts is not None:
+                    events.append([int(ts), d_inp, min(d_cac, d_inp), d_out, d_tot])
+    except OSError:
+        pass
+    return events
+
+
+def parse_claude_file(path: str) -> list[list[int]]:
+    events: list[list[int]] = []
+    seen_ids: set[str] = set()
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                msg = obj.get("message")
+                if not isinstance(msg, dict):
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                mid = msg.get("id")
+                if mid:
+                    if mid in seen_ids:
+                        continue
+                    seen_ids.add(mid)
+                ts = parse_iso_ts(obj.get("timestamp"))
+                if ts is None:
+                    continue
+                inp = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_creation_input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                )
+                cac = int(usage.get("cache_read_input_tokens") or 0)
+                o = int(usage.get("output_tokens") or 0)
+                tot = inp + o
+                if tot > 0:
+                    events.append([int(ts), inp, min(cac, inp), o, tot])
+    except OSError:
+        pass
+    return events
+
+
+def parse_pi_cloud_file(path: str) -> list[list[int]]:
+    events: list[list[int]] = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                msg = obj.get("message", obj)
+                if not isinstance(msg, dict) or "usage" not in msg:
+                    continue
+                prov = str(msg.get("provider") or "").lower()
+                if prov in LOCAL_PI_PROVIDERS:
+                    continue
+                usage = msg.get("usage")
+                if not isinstance(usage, dict):
+                    continue
+                ts = parse_iso_ts(obj.get("timestamp") or msg.get("timestamp"))
+                if ts is None:
+                    continue
+                inp = (
+                    int(usage.get("input") or 0)
+                    + int(usage.get("cacheRead") or 0)
+                    + int(usage.get("cacheWrite") or 0)
+                )
+                cac = int(usage.get("cacheRead") or 0)
+                o = int(usage.get("output") or 0)
+                tot = int(usage.get("totalTokens") or (inp + o))
+                if tot > 0:
+                    events.append([int(ts), inp, min(cac, inp), o, tot])
+    except OSError:
+        pass
+    return events
+
+
+def sum_events(events: list[list[int]], out: dict[str, dict[str, int]], c24: float, c7: float) -> None:
+    for ts, inp, cac, o, tot in events:
+        if ts >= c7:
+            b = out["7d"]
+            b["input"] += inp
+            b["cached"] += cac
+            b["output"] += o
+            b["total"] += tot
+            b["turns"] += 1
+            if ts >= c24:
+                b2 = out["24h"]
+                b2["input"] += inp
+                b2["cached"] += cac
+                b2["output"] += o
+                b2["total"] += tot
+                b2["turns"] += 1
+
+
+def empty_buckets() -> dict[str, dict[str, int]]:
+    return {
+        "24h": {"input": 0, "cached": 0, "output": 0, "total": 0, "turns": 0},
+        "7d": {"input": 0, "cached": 0, "output": 0, "total": 0, "turns": 0},
+    }
+
+
+def main() -> None:
+    t0 = time.time()
+    cutoff_24h = t0 - 86400
+    cutoff_7d = t0 - 7 * 86400
+    cache = load_cache()
+
+    gw_status = fetch_json("http://127.0.0.1:4000/admin/status")
+    gw_24h = fetch_json("http://127.0.0.1:4000/admin/stats?window=24h")
+    gw_7d = fetch_json("http://127.0.0.1:4000/admin/stats?window=7d")
+
+    ag = empty_buckets()
+    ag_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    if ag_root.is_dir():
+        for ent in os.scandir(ag_root):
+            if not ent.is_dir():
+                continue
+            p = os.path.join(ent.path, ".system_generated", "logs", "transcript.jsonl")
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if st.st_mtime >= cutoff_7d:
+                sum_events(get_cached_events(cache, p, st, parse_antigravity_file), ag, cutoff_24h, cutoff_7d)
+
+    cx = empty_buckets()
+    cx_base = Path.home() / ".codex" / "sessions"
+    if cx_base.is_dir():
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        for delta in range(0, 9):
+            d = now_dt - dt.timedelta(days=delta)
+            dp = cx_base / f"{d.year:04d}" / f"{d.month:02d}" / f"{d.day:02d}"
+            if not dp.is_dir():
+                continue
+            for ent in os.scandir(dp):
+                if not ent.name.endswith(".jsonl"):
+                    continue
+                try:
+                    st = ent.stat()
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff_7d:
+                    sum_events(get_cached_events(cache, ent.path, st, parse_codex_file), cx, cutoff_24h, cutoff_7d)
+
+    cl = empty_buckets()
+    cl_base = Path.home() / ".claude" / "projects"
+    if cl_base.is_dir():
+        for root_dir, _, filenames in os.walk(cl_base):
+            for fn in filenames:
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(root_dir, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff_7d:
+                    sum_events(get_cached_events(cache, p, st, parse_claude_file), cl, cutoff_24h, cutoff_7d)
+
+    pi = empty_buckets()
+    pi_base = Path.home() / ".pi" / "agent" / "sessions"
+    if pi_base.is_dir():
+        for root_dir, _, filenames in os.walk(pi_base):
+            for fn in filenames:
+                if not fn.endswith(".jsonl"):
+                    continue
+                p = os.path.join(root_dir, fn)
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                if st.st_mtime >= cutoff_7d:
+                    sum_events(get_cached_events(cache, p, st, parse_pi_cloud_file), pi, cutoff_24h, cutoff_7d)
+
+    save_cache(cache, cutoff_7d)
+
+    result = {
+        "host": socket.gethostname(),
+        "generated_at": int(t0),
+        "elapsed_ms": int((time.time() - t0) * 1000),
+        "llmgw_status": gw_status,
+        "llmgw_stats": {"24h": gw_24h, "7d": gw_7d},
+        "agents": {
+            "antigravity": ag,
+            "codex": cx,
+            "claude": cl,
+            "pi_cloud": pi,
+        },
+    }
+    json.dump(result, sys.stdout)
+    sys.stdout.write("\n")
+
+
+if __name__ == "__main__":
+    main()
