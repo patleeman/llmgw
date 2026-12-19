@@ -167,3 +167,22 @@ git pull && cargo build --release
 install -m 755 target/release/llmgw ~/.local/bin/llmgw.new && mv -f ~/.local/bin/llmgw.new ~/.local/bin/llmgw
 # then restart systemd (red5) or launchctl kickstart (MegaMac)
 ```
+
+---
+
+## Model Tier Policy (Static Role Split — No Mid-Thread Routing)
+
+Never auto-route or switch models mid-thread (it breaks 90%+ KV prompt caching). Pick the tier **once** at thread/automation/worker creation using `llmgw` role aliases rather than concrete model IDs:
+
+| Role / Surface | Default Model | Underlying Local Model | Use For |
+| --- | --- | --- | --- |
+| **Chief of Staff (`bot_main`) workers** | `pi / llmgw/worker` (`medium`) | `qwen4-35b-a3b` | Routine ops, file edits, scraping, brief assembly, quick lookups (`60+ tok/s`). |
+| **Kepler (`bot_kbspv4d1sx`) workers** | `pi / llmgw/smart` (`medium`) | `muse-glimmer-1.5` | Research coding, eval harnesses, dataset audits, ablations (5/5 on real commits, 0 tool errors, concise traces). |
+| **Scheduled automations** | `pi / llmgw/smart` (`medium`) | `muse-glimmer-1.5` | Daily reports, monitors, deal radar, recurring summaries. |
+| **Background plumbing** | `llmgw/decision`, `llmgw/transcribe`, `local-gateway` | `qwen4-35b-a3b`, `Qwen3-ASR` / `red4-whisper` | Titles, commit messages, dictation, Smart Queue fallback. |
+| **Main / high-judgment / multi-repo** | Cloud frontier (`antigravity / gemini-4-neon`, `codex`, `claude`) | Cloud | Chief of Staff Main, Kepler Main, ambiguous strategy, external emails, complex multi-repo architecture. |
+
+### Rules
+1. Always reference role aliases (`llmgw/worker`, `llmgw/smart`, `llmgw/decision`, `llmgw/transcribe`) in automations, bot configs, and scripts so swapping models later is a 1-line edit in `~/.config/llmgw/config.toml` + `llmgw reload`.
+2. Concrete model names (`llmgw/qwen4-35b-a3b`, `llmgw/muse-glimmer-1.5`) stay routable strictly for head-to-head A/B evals (`pi-model-packs/evals/{worker,orchestrator,neon-replay}-bench.ts`).
+3. Escalation from `llmgw/smart` to cloud frontier is manual only — start scoped repo threads local, escalate only if a thread hits a wall.
